@@ -9970,7 +9970,7 @@ void MDCache::request_cleanup(MDRequestRef& mdr)
       mdr->batch_op_map->erase(it);
     } 
     else {
-      mds->finisher->queue(new C_MDS_RetryRequest(this, new_batch_head));
+      mds->queue_waiter(new C_MDS_RetryRequest(this, new_batch_head));
     }
     /* this request is dead and owns no entry in that map anymore */
     mdr->batch_op_map = nullptr;
