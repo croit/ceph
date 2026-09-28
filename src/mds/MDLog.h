@@ -49,8 +49,13 @@ enum {
 
 #include "LogSegment.h"
 
+#include <atomic>
+#include <deque>
 #include <list>
 #include <map>
+#include <set>
+#include <string>
+#include <vector>
 
 class Journaler;
 class JournalPointer;
@@ -61,10 +66,7 @@ class ESubtreeMap;
 
 class MDLog {
 public:
-  explicit MDLog(MDSRank *m) : mds(m),
-                      replay_thread(this),
-                      recovery_thread(this),
-                      submit_thread(this) {}
+  explicit MDLog(MDSRank *m);
   ~MDLog();
 
   const std::set<LogSegment*> &get_expiring_segments() const
@@ -172,6 +174,8 @@ public:
 
   void dump_replay_status(Formatter *f) const;
 
+  void handle_conf_change(const std::set<std::string>& changed);
+
   MDSRank *mds;
   // replay state
   std::map<inodeno_t, std::set<inodeno_t>> pending_exports;
@@ -243,6 +247,9 @@ protected:
   }
 
   void _submit_thread();
+  void _wait_for_flush(MDSLogContextBase *fin);
+  void _complete_safe_events();
+  void _drop_safe_events(int r);
 
   uint64_t get_last_segment_seq() const {
     ceph_assert(!segments.empty());
@@ -289,9 +296,31 @@ protected:
   ceph::fair_mutex submit_mutex{"MDLog::submit_mutex"};
   std::condition_variable_any submit_cond;
 
+  // Completions of submitted events, in journal order, waiting for the
+  // journal to make them safe.  The submit thread appends; the finisher
+  // runs every safe one under a single mds_lock acquisition.
+  ceph::mutex safe_waiters_lock = ceph::make_mutex("MDLog::safe_waiters_lock");
+  std::deque<MDSLogContextBase*> safe_waiters;
+  // Safe completions taken off safe_waiters and not yet run, the first
+  // safe_prepared of them past pre_finish().  Finisher thread only: every
+  // C_MDL_SafeKick runs on the Journaler's finisher.  The one exception is
+  // Journaler::wait_for_flush() completing a kick inline, with -EAGAIN,
+  // when the Journaler is already STATE_STOPPING; that only happens after
+  // shutdown() has joined the submit thread, and such a kick only goes to
+  // _drop_safe_events(), which does not touch these.
+  std::vector<MDSLogContextBase*> safe_ready;
+  size_t safe_prepared = 0;
+  // mds_log_safe_batch, read once at startup and never changed, so that
+  // every completion of the process takes the same path
+  bool safe_batch = true;
+  // mds_log_safe_batch_max{,_us}, read by the finisher thread
+  std::atomic_uint64_t safe_batch_max;
+  std::atomic_uint64_t safe_batch_max_us;
+
 private:
   friend class C_MaybeExpiredSegment;
   friend class C_MDL_Flushed;
+  friend class C_MDL_SafeKick;
   friend class C_OFT_Committed;
 
   // -- segments --

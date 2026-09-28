@@ -3920,6 +3920,8 @@ const char** MDSRankDispatcher::get_tracked_conf_keys() const
     "mds_health_cache_threshold",
     "mds_inject_migrator_session_race",
     "mds_log_pause",
+    "mds_log_safe_batch_max",
+    "mds_log_safe_batch_max_us",
     "mds_max_export_size",
     "mds_max_purge_files",
     "mds_forward_all_requests_to_auth",
@@ -4031,6 +4033,7 @@ void MDSRankDispatcher::handle_conf_change(const ConfigProxy& conf, const std::s
     if (changed.count("mds_log_pause") && !g_conf()->mds_log_pause) {
       mdlog->kick_submitter();
     }
+    mdlog->handle_conf_change(changed);
     sessionmap.handle_conf_change(changed);
     server->handle_conf_change(changed);
     mdcache->handle_conf_change(changed, *mdsmap);
