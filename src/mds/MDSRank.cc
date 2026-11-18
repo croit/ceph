@@ -4203,6 +4203,7 @@ std::vector<std::string> MDSRankDispatcher::get_tracked_keys()
     "mds_session_max_caps_throttle_ratio",
     "mds_session_metadata_threshold",
     "mds_symlink_recovery",
+    "mds_traverse_drop_locks_for_lock_cache",
     "mds_use_global_snaprealm_seq_for_subvol",
     "mds_use_global_snaprealm_seq_for_subvol_case_a",
     "mds_use_global_snaprealm_seq_for_subvol_case_c",
