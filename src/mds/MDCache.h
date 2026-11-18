@@ -1587,6 +1587,10 @@ private:
   bool symlink_recovery;
   enum dirfrag_killpoint kill_dirfrag_at;
 
+  // path_traverse: drop locks instead of waiting for a cached directory's
+  // filelock wrlock while holding the dentry rdlock
+  bool traverse_drop_locks_for_lock_cache;
+
   // File size recovery
   RecoveryQueue recovery_queue;
 
