@@ -624,6 +624,8 @@ private:
   bool use_global_snaprealm_seq_for_subvol_case_e = true;
   bool use_global_snaprealm_seq_for_subvol_case_f = true;
   bool use_global_snaprealm_seq_for_subvol_case_g = true;
+  // readdir/snapdiff: leave out remote dentries whose inode is being purged
+  bool skip_purging_remote_links = false;
 
   double inject_rename_corrupt_dentry_first = 0.0;
 
