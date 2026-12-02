@@ -1252,9 +1252,19 @@ def test_suspended_bucket_copy_rename_purge():
         prefix = identities[conn.name]['old'][1] + '_'
         return [oid for oid in output.splitlines() if oid.startswith(prefix)]
 
+    def bucket_absent(conn, bucket):
+        # get_bucket() raises a 404 ClientError for a missing bucket; older
+        # rgw_multi helpers returned None instead.
+        try:
+            return conn.get_bucket(bucket) is None
+        except ClientError as e:
+            if e.response['Error']['Code'] in ('404', 'NoSuchBucket'):
+                return True
+            raise
+
     for conn in conns:
         for bucket in (old, new, retired):
-            eq(conn.get_bucket(bucket), None, 'generated fixture name already exists')
+            assert_true(bucket_absent(conn, bucket), 'generated fixture name already exists')
     primary.create_bucket(old)
     primary.s3_client.put_bucket_versioning(
         Bucket=old, VersioningConfiguration={'Status': 'Enabled'})
@@ -1407,7 +1417,7 @@ def test_suspended_bucket_copy_rename_purge():
                 ['bucket', 'stats', '--bucket', retired] + conn.zone.zone_args(),
                 check_retcode=False, read_only=True)
             assert_true(ret in (0, errno.ENOENT), 'retired bucket stats failed')
-            absent = conn.get_bucket(retired) is None
+            absent = bucket_absent(conn, retired)
             clean = clean and not raw and ret == errno.ENOENT and absent
             eq(identity(stats(conn, old)), identities[conn.name]['new'])
             check_current(conn, old, plain=True)
