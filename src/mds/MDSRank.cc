@@ -3911,6 +3911,8 @@ const char** MDSRankDispatcher::get_tracked_conf_keys() const
     "mds_cache_reservation",
     "mds_cache_trim_decay_rate",
     "mds_cap_revoke_eviction_timeout",
+    "mds_client_range_trim_batch",
+    "mds_client_range_trim_delay",
     "mds_dump_cache_threshold_file",
     "mds_dump_cache_threshold_formatter",
     "mds_enable_op_tracker",
@@ -4034,6 +4036,7 @@ void MDSRankDispatcher::handle_conf_change(const ConfigProxy& conf, const std::s
       mdlog->kick_submitter();
     }
     mdlog->handle_conf_change(changed);
+    locker->handle_conf_change(changed);
     sessionmap.handle_conf_change(changed);
     server->handle_conf_change(changed);
     mdcache->handle_conf_change(changed, *mdsmap);
