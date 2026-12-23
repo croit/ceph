@@ -136,6 +136,7 @@ namespace ceph {
   struct heartbeat_handle_d;
 }
 
+class CapAckExpediter;
 class Locker;
 class MDCache;
 class MDLog;
@@ -199,6 +200,12 @@ class MDSRank {
     }
 
     bool is_daemon_stopping() const;
+
+    // Owned by MDSDaemon, set right after construction.
+    void set_cap_ack_expediter(CapAckExpediter *e);
+    CapAckExpediter *get_cap_ack_expediter() const {
+      return cap_ack_expediter;
+    }
     void send_to_peers(const ref_t<Message>& m);
 
     MDSTableClient *get_table_client(int t);
@@ -417,6 +424,7 @@ class MDSRank {
     Server *server = nullptr;
     MDCache *mdcache = nullptr;
     Locker *locker = nullptr;
+    CapAckExpediter *cap_ack_expediter = nullptr;
     MDLog *mdlog = nullptr;
     MDBalancer *balancer = nullptr;
     ScrubStack *scrubstack = nullptr;

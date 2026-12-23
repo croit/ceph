@@ -33,6 +33,7 @@
 #include "SnapServer.h"
 #include "MDBalancer.h"
 #include "Migrator.h"
+#include "CapAckExpediter.h"
 #include "Locker.h"
 #include "InoTable.h"
 #include "mon/MonClient.h"
@@ -1593,6 +1594,13 @@ double MDSRank::get_dispatch_queue_max_age(utime_t now) const
 bool MDSRank::is_daemon_stopping() const
 {
   return stopping;
+}
+
+void MDSRank::set_cap_ack_expediter(CapAckExpediter *e)
+{
+  cap_ack_expediter = e;
+  cap_ack_expediter->set_enabled(
+    g_conf().get_val<bool>("mds_cap_revoke_ack_expedite"));
 }
 
 void MDSRank::request_state(MDSMap::DaemonState s)
@@ -3956,6 +3964,7 @@ const char** MDSRankDispatcher::get_tracked_conf_keys() const
     "mds_allow_async_dirops",
     "mds_traverse_drop_locks_for_lock_cache",
     "mds_skip_purging_remote_links",
+    "mds_cap_revoke_ack_expedite",
     "mds_inject_client_caps_delay",
     NULL
   };

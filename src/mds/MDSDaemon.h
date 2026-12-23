@@ -33,6 +33,7 @@
 #include "msg/Dispatcher.h"
 
 #include "Beacon.h"
+#include "CapAckExpediter.h"
 #include "MDSMap.h"
 #include "MDSRank.h"
 
@@ -140,12 +141,19 @@ class MDSDaemon : public Dispatcher {
 
   MDSRankDispatcher *mds_rank = nullptr;
 
+  // Moves clients' answers to cap revokes ahead of their queued messages.
+  CapAckExpediter cap_ack_expediter;
+
   // tick and other timer fun
   Context *tick_event = nullptr;
   class MDSSocketHook *asok_hook = nullptr;
 
  private:
   bool ms_dispatch2(const ref_t<Message> &m) override;
+  // Registered as a fast dispatcher only to see each message before it is
+  // queued; nothing is fast dispatched.
+  bool ms_can_fast_dispatch_any() const override { return true; }
+  void ms_fast_preprocess2(const ref_t<Message> &m) override;
   bool ms_handle_fast_authentication(Connection *con) override;
   void ms_handle_accept(Connection *con) override;
   void ms_handle_connect(Connection *con) override;
