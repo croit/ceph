@@ -14,3 +14,10 @@ add_executable(unittest_mds_sessionfilter
 add_ceph_unittest(unittest_mds_sessionfilter)
 target_link_libraries(unittest_mds_sessionfilter mds osdc ceph-common global ${BLKID_LIBRARIES})
 
+# unittest_mds_cap_ack_expediter
+add_executable(unittest_mds_cap_ack_expediter
+  TestCapAckExpediter.cc
+  $<TARGET_OBJECTS:unit-main>
+  )
+add_ceph_unittest(unittest_mds_cap_ack_expediter)
+target_link_libraries(unittest_mds_cap_ack_expediter mds global ${BLKID_LIBRARIES})
