@@ -2,6 +2,7 @@ from io import StringIO
 
 from tasks.cephfs.fuse_mount import FuseMount
 from tasks.cephfs.cephfs_test_case import CephFSTestCase, classhook
+from teuthology.contextutil import safe_while
 from teuthology.exceptions import CommandFailedError
 from textwrap import dedent
 from threading import Thread
@@ -768,3 +769,466 @@ class TestSkipReplayInoTable(CephFSTestCase):
 
         ls_out = set(self.mount_a.ls("test_alloc_ino/"))
         self.assertEqual(ls_out, set({"dir1", "dir2"}))
+
+
+class CapRevokeAnswerHelpers(object):
+    """
+    Helpers for the tests of mds_cap_revoke_ack_expedite.  mount_a sends a
+    burst of cap updates that mds_inject_client_caps_delay keeps queued at
+    the MDS, while mount_b needs caps that mount_a holds, so that mount_a's
+    answer to the revoke decides how long mount_b waits.
+    """
+    NUM_FILES = 2000
+    # time the MDS spends on each client cap message
+    CAPS_DELAY = 0.003
+    # bytes of client messages queued at the MDS that count as a burst
+    # (about half of the burst's cap updates)
+    QUEUED_BYTES = 100000
+
+    def setUp(self):
+        super().setUp()
+        if not isinstance(self.mount_a, FuseMount):
+            self.skipTest("Requires ceph-fuse, which releases unwanted caps "
+                          "in one burst after client_caps_release_delay")
+        self.release_delay = float(self.mount_a.admin_socket(
+            ['config', 'get', 'client_caps_release_delay'])
+            ['client_caps_release_delay'])
+        hard = int(self.mount_a.run_python(
+            "import resource\n"
+            "print(resource.getrlimit(resource.RLIMIT_NOFILE)[1])"))
+        if hard < self.NUM_FILES + 64:
+            self.skipTest(f"Requires a hard limit of {self.NUM_FILES + 64} "
+                          f"open files, have {hard}")
+
+    def tearDown(self):
+        # the daemons outlive the test; put their config back
+        for r in self.fs.get_ranks():
+            for opt, val in (('mds_inject_client_caps_delay', '0'),
+                             ('mds_cap_revoke_ack_expedite', 'true')):
+                try:
+                    self.fs.rank_asok(['config', 'set', opt, val],
+                                      rank=r['rank'])
+                except Exception as e:
+                    log.warning(f"could not reset {opt} on rank "
+                                f"{r['rank']}: {e}")
+        super().tearDown()
+
+    def _perf(self, rank=0):
+        perf = self.perf_dump(rank=rank)
+        queued = perf.get('throttle-msgr_dispatch_throttler-mds',
+                          {}).get('val')
+        return (perf['mds']['handle_client_caps'],
+                perf['mds_cap_ack']['expedited'],
+                perf['mds_cap_ack']['kept_in_order'], queued,
+                perf['mds']['ceph_cap_op_revoke'])
+
+    def _wait_caps_idle(self, rank=0):
+        """Wait until the MDS has handled the queued client cap messages."""
+        last = self._perf(rank)[0]
+        with safe_while(sleep=2, tries=150,
+                        action='wait for client cap messages') as proceed:
+            while proceed():
+                handled = self._perf(rank)[0]
+                if handled == last:
+                    return
+                last = handled
+
+    def _has_cap(self, issued, cap):
+        """cap is a group and a letter in it, like 'Fw' in 'pAsxFsxcrwb'."""
+        m = re.search(cap[0] + r'([a-z]+)', issued)
+        return bool(m) and cap[1] in m.group(1)
+
+    def _issued(self, mount, path, rank=0):
+        ino = mount.path_to_ino(path)
+        client_id = int(mount.get_global_id())
+        inode = self.fs.rank_asok(['dump', 'inode', str(ino)], rank=rank)
+        for cap in inode['client_caps']:
+            if cap['client_id'] == client_id:
+                return cap['issued']
+        return ''
+
+    def _make_burst_files(self):
+        """mount_a creates the files of the burst and drops their caps."""
+        self.mount_a.run_shell(['mkdir', 'burst'])
+        self.mount_a.run_python(dedent(f"""
+            import os
+            d = os.path.join("{self.mount_a.hostfs_mntpt}", "burst")
+            for i in range({self.NUM_FILES}):
+                open(os.path.join(d, f"f{{i}}"), "w").close()
+            """))
+        # let the caps of the creates be released
+        time.sleep(self.release_delay + 3)
+
+    def _setup_shared(self, name, rank=0):
+        """
+        A directory where mount_a holds Fs, so that a create by mount_b
+        needs a revoke from mount_a.
+        """
+        self.mount_a.run_shell(['mkdir', name])
+        self.mount_b.run_shell(['stat', name])
+        self.mount_a.run_shell(['ls', name])
+        issued = self._issued(self.mount_a, name, rank)
+        self.assertTrue(self._has_cap(issued, 'Fs'),
+                        f"mount_a does not hold Fs on {name}: {issued}")
+
+    def _start_burst(self, rank=0, delay=None):
+        """
+        mount_a opens all burst files and then closes them.  ceph-fuse
+        sends a cap update for each close, at once or after
+        client_caps_release_delay, and the injected delay keeps them queued
+        at the MDS.  Returns the perf counters from before the burst.
+        """
+        self.fs.rank_asok(['config', 'set', 'mds_inject_client_caps_delay',
+                           str(delay or self.CAPS_DELAY)], rank=rank)
+        before = self._perf(rank)
+        # all files are open at once, so that the closes and their cap
+        # updates come in one burst
+        self.mount_a.run_python(dedent(f"""
+            import os, resource
+            hard = resource.getrlimit(resource.RLIMIT_NOFILE)[1]
+            resource.setrlimit(resource.RLIMIT_NOFILE, (hard, hard))
+            d = os.path.join("{self.mount_a.hostfs_mntpt}", "burst")
+            fds = [os.open(os.path.join(d, f"f{{i}}"), os.O_RDWR)
+                   for i in range({self.NUM_FILES})]
+            for fd in fds:
+                os.close(fd)
+            """))
+
+        # wait until the MDS works on the burst and the rest of it is queued
+        # ceph-fuse sends some of the updates at once and the rest after
+        # client_caps_release_delay: wait until the MDS has a real queue
+        with safe_while(sleep=0.2, tries=int(self.release_delay * 20) + 100,
+                        action='wait for the cap burst') as proceed:
+            while proceed():
+                handled, _, _, queued, _ = self._perf(rank)
+                if handled - before[0] >= 20 and \
+                   (queued is None or queued >= self.QUEUED_BYTES):
+                    break
+        log.info(f"cap burst started: handled {handled - before[0]}, "
+                 f"queued {queued} bytes")
+        return before
+
+    def _end_burst(self, before, rank=0):
+        """
+        Wait until the burst is handled and remove the delay.  Returns how
+        many cap messages the MDS handled, how many answers it moved ahead
+        and how many it kept in order since `before`.
+        """
+        self._wait_caps_idle(rank)
+        self.fs.rank_asok(['config', 'set', 'mds_inject_client_caps_delay',
+                           '0'], rank=rank)
+        after = self._perf(rank)
+        return tuple(after[i] - before[i] for i in range(3))
+
+    def _create_wait(self, expedite, set_during_burst=False):
+        """
+        Let mount_a send a burst of cap updates, then time a create by
+        mount_b in a directory where mount_a holds Fs.  The option is set
+        before the burst, or while it is queued.  Returns the time the
+        create took, the answers the MDS moved ahead and the number of cap
+        messages it handled.
+        """
+        shared = f"shared_{'on' if expedite else 'off'}"
+        self._setup_shared(shared)
+        option = ['config', 'set', 'mds_cap_revoke_ack_expedite',
+                  str(expedite).lower()]
+        if not set_during_burst:
+            self.fs.rank_asok(option)
+        self._wait_caps_idle()
+        before = self._start_burst()
+        if set_during_burst:
+            self.fs.rank_asok(option)
+        # answers moved ahead are counted from here, with the option in
+        # effect; the burst itself can cause revokes and answers before
+        switched = self._perf()
+
+        t0 = time.time()
+        self.mount_b.run_shell(['touch', f'{shared}/new'])
+        waited = time.time() - t0
+        self.assertGreater(self._perf()[4], switched[4],
+                           "the create needed no revoke")
+
+        burst, _, kept = self._end_burst(before)
+        expedited = self._perf()[1] - switched[1]
+        log.info(f"expedite={expedite}: create waited {waited:.2f}s, "
+                 f"{expedited} answers moved ahead, {kept} kept in order, "
+                 f"{burst} cap messages")
+        return waited, expedited, burst
+
+    def _pin(self, mount, path, rank):
+        mount.run_python(dedent(f"""
+            import os
+            os.setxattr(os.path.join("{mount.hostfs_mntpt}", "{path}"),
+                        "ceph.dir.pin", b"{rank}")
+            """))
+
+    def _wait_auth(self, path, rank, timeout=120):
+        """Wait until rank is the authority of the subtree at path."""
+        with safe_while(sleep=2, tries=timeout // 2,
+                        action=f'wait for {path} on rank {rank}') as proceed:
+            while proceed():
+                for s in self.fs.rank_asok(['get', 'subtrees'], rank=rank):
+                    if s['dir']['path'] == path and s['auth_first'] == rank:
+                        return
+
+
+class TestCapRevokeAnswer(CapRevokeAnswerHelpers, CephFSTestCase):
+    CLIENTS_REQUIRED = 2
+
+    def test_revoke_answer_overtakes_cap_burst(self):
+        self._make_burst_files()
+
+        slow, expedited, burst = self._create_wait(expedite=False)
+        self.assertGreater(burst, self.NUM_FILES // 4, "no cap burst")
+        self.assertEqual(expedited, 0)
+        # the create waits for mount_a's answer behind the burst
+        self.assertGreater(slow, 2.0)
+
+        fast, expedited, burst = self._create_wait(expedite=True)
+        self.assertGreater(burst, self.NUM_FILES // 4, "no cap burst")
+        self.assertGreater(expedited, 0)
+        self.assertLess(fast, slow / 3)
+
+    def test_option_toggle_during_burst(self):
+        """
+        mds_cap_revoke_ack_expedite can be changed while a burst is queued;
+        the next answer follows the new setting.
+        """
+        self._make_burst_files()
+
+        slow, expedited, burst = self._create_wait(expedite=False,
+                                                   set_during_burst=True)
+        self.assertGreater(burst, self.NUM_FILES // 4, "no cap burst")
+        self.assertEqual(expedited, 0)
+        self.assertGreater(slow, 2.0)
+
+        fast, expedited, burst = self._create_wait(expedite=True,
+                                                   set_during_burst=True)
+        self.assertGreater(burst, self.NUM_FILES // 4, "no cap burst")
+        self.assertGreater(expedited, 0)
+        self.assertLess(fast, slow / 3)
+
+    def test_renewal_moves_ahead_of_burst(self):
+        """
+        A session renewal queued behind the burst lets mount_a's caps go
+        stale on its side after mds_session_timeout, so that even a stat
+        of its own file waits for the burst.  With the option on the
+        renewal is handled ahead of the burst and the stat stays local.
+        """
+        timeout = float(self.fs.get_var('session_timeout'))
+        self._make_burst_files()
+        self.mount_a.run_shell(['mkdir', 'mine'])
+        self.mount_a.write_file('mine/f', 'x')
+        for expedite in (False, True):
+            self.fs.rank_asok(['config', 'set', 'mds_cap_revoke_ack_expedite',
+                               str(expedite).lower()])
+            self._wait_caps_idle()
+            renewals = self.perf_dump()['mds_cap_ack']['renewals_expedited']
+            # the burst outlasts the session timeout
+            before = self._start_burst(delay=(timeout + 20) / self.NUM_FILES)
+            time.sleep(timeout + 5)
+
+            t0 = time.time()
+            self.mount_a.run_shell(['stat', 'mine/f'])
+            waited = time.time() - t0
+
+            burst, _, _ = self._end_burst(before)
+            renewals = self.perf_dump()['mds_cap_ack']['renewals_expedited'] \
+                - renewals
+            log.info(f"expedite={expedite}: stat by mount_a waited "
+                     f"{waited:.2f}s, {renewals} renewals moved ahead, "
+                     f"{burst} cap messages")
+            self.assertGreater(burst, self.NUM_FILES // 4, "no cap burst")
+            if expedite:
+                self.assertGreater(renewals, 0)
+                self.assertLess(waited, 2.0)
+            else:
+                self.assertEqual(renewals, 0)
+                self.assertGreater(waited, 5.0)
+
+    def test_earlier_request_for_same_inode_keeps_order(self):
+        """
+        A request of mount_a about the directory is queued behind its burst
+        when the revoke arrives.  The answer must not overtake it, so that
+        the MDS sees both in order: mount_b's create waits for the burst,
+        and both changes are there.
+        """
+        self._make_burst_files()
+        self._setup_shared('shared')
+        self._wait_caps_idle()
+        before = self._start_burst()
+        # setxattr is a request to the MDS; it gives up Xs, not Fs
+        setxattr = self.mount_a._run_python(dedent(f"""
+            import os
+            os.setxattr(os.path.join("{self.mount_a.hostfs_mntpt}", "shared"),
+                        "user.burst", b"1")
+            """))
+        time.sleep(0.5)
+
+        revokes = self._perf()[4]
+        t0 = time.time()
+        self.mount_b.run_shell(['touch', 'shared/new'])
+        waited = time.time() - t0
+        self.assertGreater(self._perf()[4], revokes,
+                           "the create needed no revoke")
+        setxattr.wait()
+
+        burst, expedited, kept = self._end_burst(before)
+        log.info(f"create waited {waited:.2f}s, {expedited} answers moved "
+                 f"ahead, {kept} kept in order, {burst} cap messages")
+        self.assertGreater(burst, self.NUM_FILES // 4, "no cap burst")
+        self.assertGreaterEqual(kept, 1, "no answer kept in order")
+        self.assertGreater(waited, 1.0)
+        self.assertEqual(['new'], self.mount_a.ls('shared'))
+        self.assertEqual('1', self.mount_b.run_python(dedent(f"""
+            import os
+            print(os.getxattr(os.path.join("{self.mount_b.hostfs_mntpt}",
+                                           "shared"), "user.burst").decode())
+            """)))
+
+    def test_flush_answer_keeps_order(self):
+        """
+        A revoke answer that flushes dirty metadata is not moved ahead: it
+        stays behind mount_a's burst, and mount_b sees what mount_a changed.
+        """
+        self._make_burst_files()
+        self.mount_a.run_shell(['mkdir', 'dirty'])
+        # mount_a keeps the file open, so that ceph-fuse keeps its caps
+        holder = self.mount_a._run_python(dedent(f"""
+            import os, time
+            p = os.path.join("{self.mount_a.hostfs_mntpt}", "dirty", "f")
+            fd = os.open(p, os.O_CREAT | os.O_RDWR, 0o644)
+            os.write(fd, b"x")
+            while True:
+                time.sleep(1)
+            """))
+        self.mount_a.background_procs.append(holder)
+        with safe_while(sleep=1, tries=30, action='wait for Ax') as proceed:
+            while proceed():
+                if self.mount_a.run_shell(['test', '-e', 'dirty/f'],
+                                          check_status=False).exitstatus == 0 \
+                   and self._has_cap(self._issued(self.mount_a, 'dirty/f'),
+                                     'Ax'):
+                    break
+        # let ceph-fuse flush what the create and the write left dirty
+        time.sleep(self.release_delay + 1)
+        self._wait_caps_idle()
+        before = self._start_burst()
+        # ceph-fuse changes the mode under its Ax and holds it as dirty
+        # until the MDS asks for the cap: the answer carries the flush
+        self.mount_a.run_shell(['chmod', '640', 'dirty/f'])
+
+        revokes = self._perf()[4]
+        t0 = time.time()
+        mode = self.mount_b.run_shell(['stat', '-c', '%a', 'dirty/f']
+                                      ).stdout.getvalue().strip()
+        waited = time.time() - t0
+        self.assertGreater(self._perf()[4], revokes,
+                           "the stat needed no revoke")
+
+        burst, expedited, kept = self._end_burst(before)
+        self.mount_a.kill_background(holder)
+        log.info(f"stat waited {waited:.2f}s, {expedited} answers moved "
+                 f"ahead, {kept} kept in order, {burst} cap messages")
+        self.assertEqual(mode, '640')
+        self.assertGreater(burst, self.NUM_FILES // 4, "no cap burst")
+        self.assertGreaterEqual(kept, 1, "no answer kept in order")
+        # the flush waited for the burst
+        self.assertGreater(waited, 1.0)
+
+    def test_failover_with_queued_burst(self):
+        """
+        The MDS fails while mount_a's burst is queued and mount_b waits for
+        mount_a's answer to a revoke.  The create finishes on the new MDS,
+        which moves answers ahead like the old one.
+        """
+        self._make_burst_files()
+        self._setup_shared('shared')
+        self._wait_caps_idle()
+        before = self._start_burst()
+        touch = self.mount_b.run_shell(['touch', 'shared/new'], wait=False)
+
+        self.fs.rank_fail()
+        self.fs.wait_for_daemons()
+        touch.wait()
+        self.assertIn('new', self.mount_a.ls('shared'))
+        self.mount_b.run_shell(['touch', 'shared/new2'])
+        self.assertIn('new2', self.mount_a.ls('shared'))
+
+        self._wait_caps_idle()
+        fast, expedited, burst = self._create_wait(expedite=True)
+        self.assertGreater(burst, self.NUM_FILES // 4, "no cap burst")
+        self.assertGreater(expedited, 0)
+        self.assertLess(fast, 1.0)
+
+    def test_evicted_client_with_queued_burst(self):
+        """
+        mount_a is evicted while its burst is queued and mount_b waits for
+        its answer to a revoke.  The create finishes, and a new session of
+        mount_a gets its answers moved ahead again.
+        """
+        self._make_burst_files()
+        self._setup_shared('shared')
+        self._wait_caps_idle()
+        a_id = self.mount_a.get_global_id()
+        before = self._start_burst()
+        touch = self.mount_b.run_shell(['touch', 'shared/new'], wait=False)
+
+        self.fs.rank_asok(['session', 'evict', str(a_id)])
+        touch.wait()
+        self.wait_until_evicted(a_id)
+        self._end_burst(before)
+        self.mount_a.umount_wait(force=True)
+        self.mount_a.mount_wait()
+        self.assertIn('new', self.mount_a.ls('shared'))
+
+        fast, expedited, burst = self._create_wait(expedite=True)
+        self.assertGreater(burst, self.NUM_FILES // 4, "no cap burst")
+        self.assertGreater(expedited, 0)
+        self.assertLess(fast, 1.0)
+
+
+class TestCapRevokeAnswerMultiMDS(CapRevokeAnswerHelpers, CephFSTestCase):
+    CLIENTS_REQUIRED = 2
+    MDSS_REQUIRED = 2
+
+    def test_export_with_pending_revoke(self):
+        """
+        The directory where mount_a holds Fs is moved to another rank while
+        mount_b waits for mount_a's answer to a revoke and mount_a's burst
+        is queued.  With the answers kept in order and with them moved
+        ahead, the create finishes and both ranks stay active.
+        """
+        self.fs.set_max_mds(2)
+        self.fs.wait_for_daemons()
+        self._make_burst_files()
+        self._pin(self.mount_b, 'burst', 0)
+        self._wait_auth('/burst', 0)
+
+        for expedite in (False, True):
+            shared = f"shared_{'on' if expedite else 'off'}"
+            self._setup_shared(shared)
+            self._pin(self.mount_b, shared, 0)
+            self._wait_auth(f'/{shared}', 0)
+            self.fs.rank_asok(['config', 'set', 'mds_cap_revoke_ack_expedite',
+                               str(expedite).lower()], rank=0)
+            self._wait_caps_idle()
+            before = self._start_burst()
+            touch = self.mount_b.run_shell(['touch', f'{shared}/new'],
+                                           wait=False)
+            time.sleep(0.5)
+            self._pin(self.mount_b, shared, 1)
+            touch.wait()
+            self._wait_auth(f'/{shared}', 1)
+
+            burst, expedited, kept = self._end_burst(before)
+            log.info(f"expedite={expedite}: {expedited} answers moved "
+                     f"ahead, {kept} kept in order, {burst} cap messages")
+            self.assertGreater(burst, self.NUM_FILES // 4, "no cap burst")
+            self.assertGreater(expedited + kept, 0, "no answer seen")
+            if not expedite:
+                self.assertEqual(expedited, 0)
+            self.assertIn('new', self.mount_a.ls(shared))
+            self.mount_a.run_shell(['touch', f'{shared}/new_a'])
+            self.assertIn('new_a', self.mount_b.ls(shared))
+            self.assertEqual(len(self.fs.get_active_names()), 2)
