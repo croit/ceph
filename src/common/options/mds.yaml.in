@@ -1564,6 +1564,18 @@ options:
   default: false
   services:
   - mds
+- name: mds_inject_client_caps_delay
+  type: float
+  level: dev
+  desc: seconds to sleep while handling each client cap message (for testing
+    only)
+  long_desc: Makes every client cap message expensive to handle, so that a
+    burst of cap messages from one client stays queued at the MDS for a while.
+  default: 0
+  services:
+  - mds
+  flags:
+  - runtime
 - name: mds_request_load_average_decay_rate
   type: float
   level: advanced

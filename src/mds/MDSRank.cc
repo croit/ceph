@@ -3956,6 +3956,7 @@ const char** MDSRankDispatcher::get_tracked_conf_keys() const
     "mds_allow_async_dirops",
     "mds_traverse_drop_locks_for_lock_cache",
     "mds_skip_purging_remote_links",
+    "mds_inject_client_caps_delay",
     NULL
   };
   return KEYS;

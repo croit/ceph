@@ -289,6 +289,9 @@ private:
   // removals are journaled.
   uint64_t range_trim_batch;
   double range_trim_delay;
+
+  // mds_inject_client_caps_delay, for testing
+  double inject_client_caps_delay;
   MutationRef range_trim_mut;
   std::map<CInode*, std::set<client_t>> pending_range_trims;
   size_t num_pending_range_trims = 0;

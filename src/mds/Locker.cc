@@ -13,6 +13,8 @@
  */
 
 
+#include <thread>
+
 #include "CDir.h"
 #include "CDentry.h"
 #include "CInode.h"
@@ -76,6 +78,7 @@ Locker::Locker(MDSRank *m, MDCache *c) :
 {
   range_trim_batch = g_conf().get_val<uint64_t>("mds_client_range_trim_batch");
   range_trim_delay = g_conf().get_val<double>("mds_client_range_trim_delay");
+  inject_client_caps_delay = g_conf().get_val<double>("mds_inject_client_caps_delay");
 }
 
 void Locker::handle_conf_change(const std::set<std::string>& changed)
@@ -84,6 +87,8 @@ void Locker::handle_conf_change(const std::set<std::string>& changed)
     range_trim_batch = g_conf().get_val<uint64_t>("mds_client_range_trim_batch");
   if (changed.count("mds_client_range_trim_delay"))
     range_trim_delay = g_conf().get_val<double>("mds_client_range_trim_delay");
+  if (changed.count("mds_inject_client_caps_delay"))
+    inject_client_caps_delay = g_conf().get_val<double>("mds_inject_client_caps_delay");
   if (num_pending_range_trims > 0 &&
       (range_trim_batch == 0 || num_pending_range_trims >= range_trim_batch))
     flush_client_range_trims();
@@ -3375,6 +3380,12 @@ void Locker::handle_client_caps(const cref_t<MClientCaps> &m)
   if (mds->logger) mds->logger->inc(l_mdss_handle_client_caps);
   if (dirty) {
       if (mds->logger) mds->logger->inc(l_mdss_handle_client_caps_dirty);
+  }
+
+  if (inject_client_caps_delay > 0) {
+    dout(20) << __func__ << " injecting " << inject_client_caps_delay
+	     << "s delay" << dendl;
+    std::this_thread::sleep_for(ceph::make_timespan(inject_client_caps_delay));
   }
 
   if (m->get_client_tid() > 0 && session &&
