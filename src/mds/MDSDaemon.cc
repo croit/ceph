@@ -77,6 +77,7 @@ MDSDaemon::MDSDaemon(std::string_view n, Messenger *m, MonClient *mc,
   ioctx(ioctx),
   mgrc(m->cct, m, &mc->monmap),
   log_client(m->cct, messenger, &mc->monmap, LogClient::NO_FLAGS),
+  cap_ack_expediter(m->cct),
   starttime(mono_clock::now())
 {
   orig_argc = 0;
@@ -833,6 +834,7 @@ void MDSDaemon::handle_mds_map(const cref_t<MMDSMap> &m)
           new LambdaContext([this](int r){respawn();}),
           new LambdaContext([this](int r){suicide();}),
 	  ioctx);
+      mds_rank->set_cap_ack_expediter(&cap_ack_expediter);
       dout(10) <<  __func__ << ": initializing MDS rank "
                << mds_rank->get_nodeid() << dendl;
       mds_rank->init();
@@ -967,9 +969,15 @@ void MDSDaemon::respawn()
 
 
 
+void MDSDaemon::ms_fast_preprocess2(const ref_t<Message> &m)
+{
+  cap_ack_expediter.preprocess(m);
+}
+
 bool MDSDaemon::ms_dispatch2(const ref_t<Message> &m)
 {
   dout(25) << __func__ << ": processing " << m << dendl;
+  cap_ack_expediter.dispatched(m);
   std::lock_guard l(mds_lock);
   if (stopping) {
     return false;

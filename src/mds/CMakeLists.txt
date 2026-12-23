@@ -5,6 +5,7 @@ endif()
 
 set(mds_srcs
   BatchOp.cc
+  CapAckExpediter.cc
   Capability.cc
   MDSDaemon.cc
   MDSRank.cc

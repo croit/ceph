@@ -1591,6 +1591,25 @@ options:
   default: 0
   services:
   - mds
+- name: mds_cap_revoke_ack_expedite
+  type: bool
+  level: advanced
+  desc: handle a client's answer to a cap revoke before the client's earlier
+    queued messages
+  long_desc: A client that releases caps on many inodes at once can have
+    thousands of cap messages queued at the MDS.  Its answer to a cap revoke
+    then waits behind all of them, and so does every request that needs the
+    revoked caps.  With this option the MDS handles such an answer next,
+    ahead of the queue, if it carries no dirty metadata and no flush, and no
+    earlier message from the same client about the same inode is still
+    queued.  The client's session renewals are handled ahead of its queue
+    as well, so that its caps do not go stale on its side while the burst
+    waits.
+  default: true
+  services:
+  - mds
+  flags:
+  - runtime
 - name: mds_dump_cache_threshold_formatter
   type: size
   level: dev

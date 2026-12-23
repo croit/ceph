@@ -15,6 +15,7 @@
 
 #include <thread>
 
+#include "CapAckExpediter.h"
 #include "CDir.h"
 #include "CDentry.h"
 #include "CInode.h"
@@ -89,6 +90,9 @@ void Locker::handle_conf_change(const std::set<std::string>& changed)
     range_trim_delay = g_conf().get_val<double>("mds_client_range_trim_delay");
   if (changed.count("mds_inject_client_caps_delay"))
     inject_client_caps_delay = g_conf().get_val<double>("mds_inject_client_caps_delay");
+  if (changed.count("mds_cap_revoke_ack_expedite") && mds->get_cap_ack_expediter())
+    mds->get_cap_ack_expediter()->set_enabled(
+      g_conf().get_val<bool>("mds_cap_revoke_ack_expedite"));
   if (num_pending_range_trims > 0 &&
       (range_trim_batch == 0 || num_pending_range_trims >= range_trim_batch))
     flush_client_range_trims();
@@ -2654,6 +2658,8 @@ int Locker::issue_caps(CInode *in, Capability *only_cap)
 	revoking_caps_by_client[cap->get_client()].push_back(&cap->item_client_revoking_caps);
 	cap->set_last_revoke_stamp(ceph_clock_now());
 	cap->reset_num_revoke_warnings();
+	if (auto e = mds->get_cap_ack_expediter(); e)
+	  e->revoke_sent(cap->get_client(), in->ino(), cap->get_last_seq());
       } else {
         if (mds->logger) mds->logger->inc(l_mdss_ceph_cap_op_grant);
       }
@@ -4428,6 +4434,18 @@ void Locker::caps_tick()
   }
 
   dout(20) << __func__ << " " << revoking_caps.size() << " revoking caps" << dendl;
+
+  if (auto e = mds->get_cap_ack_expediter(); e) {
+    // forget revokes whose cap is gone or was released without an answer
+    if (e->get_num_revoking() > 0) {
+      std::vector<std::pair<client_t, inodeno_t>> still_revoking;
+      still_revoking.reserve(revoking_caps.size());
+      for (auto p = revoking_caps.begin(); !p.end(); ++p)
+	still_revoking.emplace_back((*p)->get_client(), (*p)->get_inode()->ino());
+      e->retain_revokes(still_revoking);
+    }
+    e->trim_connections();
+  }
 
   now = ceph_clock_now();
   int n = 0;
