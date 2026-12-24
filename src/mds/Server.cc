@@ -21,6 +21,7 @@
 
 #include "MDSRank.h"
 #include "Server.h"
+#include "CapAckExpediter.h"
 #include "Locker.h"
 #include "MDCache.h"
 #include "MDLog.h"
@@ -800,7 +801,11 @@ void Server::handle_client_session(const cref_t<MClientSession> &m)
 	mds->locker->resume_stale_caps(session);
 	mds->sessionmap.touch_session(session);
       }
-      trim_completed_request_list(m->oldest_client_tid, session);
+      // Not for a renewal that was moved ahead of the client's earlier
+      // messages: see the completed flushes in Locker::handle_client_caps.
+      // The next request or renewal in order trims instead.
+      if (!CapAckExpediter::moved_ahead(*m))
+	trim_completed_request_list(m->oldest_client_tid, session);
       auto reply = make_message<MClientSession>(CEPH_SESSION_RENEWCAPS, m->get_seq());
       mds->send_message_client(reply, session);
     } else {

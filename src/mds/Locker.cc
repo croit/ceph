@@ -3419,7 +3419,14 @@ void Locker::handle_client_caps(const cref_t<MClientCaps> &m)
   }
 
   // "oldest flush tid" > 0 means client uses unique TID for each flush
-  if (m->get_oldest_flush_tid() > 0 && session) {
+  //
+  // A message that was moved ahead of the client's earlier messages does not
+  // trim.  An earlier message may be a second copy of a flush that is
+  // complete by now (a client sends its pending flushes again after a cap
+  // import), and it is only recognized above while its tid is recorded.  The
+  // next message in order trims instead.
+  if (m->get_oldest_flush_tid() > 0 && session &&
+      !CapAckExpediter::moved_ahead(*m)) {
     if (session->trim_completed_flushes(m->get_oldest_flush_tid())) {
       mds->mdlog->get_current_segment()->touched_sessions.insert(session->info.inst.name);
 
