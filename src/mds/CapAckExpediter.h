@@ -20,6 +20,7 @@
 
 #include "common/ceph_mutex.h"
 #include "include/fs_types.h"
+#include "include/msgr.h"
 #include "include/types.h"
 #include "msg/Connection.h"
 #include "msg/Message.h"
@@ -45,10 +46,18 @@ class PerfCounters;
  *  - no earlier message on the same connection that refers to the same
  *    inode is still queued.
  * So the order of a client's messages about the same inode never changes;
- * only messages about other inodes are overtaken, which the cap protocol
- * handles per inode anyway.  The messenger only keeps the order of the
- * messages of one connection, so the queued messages are counted per
- * connection.
+ * only messages about other inodes are overtaken, and the cap state is
+ * kept per inode.  The messenger only keeps the order of the messages of
+ * one connection, so the queued messages are counted per connection.
+ *
+ * Two records are kept per session, not per inode: the completed flushes
+ * and the completed requests.  A cap message says which flushes the client
+ * still waits for, a renewal which requests, and the MDS forgets the
+ * completed ones below that.  An overtaken message can be a second copy of
+ * a flush that is complete by now (a client sends its pending flushes again
+ * after a cap import), and it is only recognized while its tid is still
+ * recorded.  So a message that was moved ahead does not trim these records
+ * (see moved_ahead()); the next message in order does.
  *
  * An answer can only be moved ahead once the messenger has read it from
  * the socket.  A client whose queued messages exceed
@@ -86,6 +95,14 @@ public:
   }
   bool is_enabled() const {
     return enabled;
+  }
+
+  // True if m was queued above the default priority, so that it may be
+  // handled ahead of earlier messages of its connection: preprocess() moved
+  // it ahead, or the sender itself chose the priority.  Such a message must
+  // not be used to forget what an earlier message may still need.
+  static bool moved_ahead(const Message &m) {
+    return m.get_priority() > CEPH_MSG_PRIO_DEFAULT;
   }
 
   // Messenger thread, before the message is queued for dispatch.
