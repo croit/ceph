@@ -481,3 +481,50 @@ TEST(CapAckExpediter, RenewalAfterTheBurstWasHandledKeepsPriority)
   EXPECT_EQ(0u, e.get_num_queued());
   EXPECT_FALSE(queue(e, session_msg(CEPH_SESSION_REQUEST_RENEWCAPS)));
 }
+
+// The handlers must not trim the session's completed flushes and requests
+// on a message that was moved ahead; moved_ahead() is how they tell.
+TEST(CapAckExpediter, MovedAheadMessagesCanBeTold)
+{
+  CapAckExpediter e(g_ceph_context);
+  std::vector<ceph::ref_t<Message>> queued;
+
+  // an ordinary message
+  auto first = caps_msg(inodeno_t(0x200), 1);
+  EXPECT_FALSE(queue(e, first));
+  EXPECT_FALSE(CapAckExpediter::moved_ahead(*first));
+  queued.push_back(first);
+
+  // an answer that is moved ahead
+  e.revoke_sent(CLIENT, inodeno_t(0x100), 5);
+  auto ack = caps_msg(inodeno_t(0x100), 5);
+  EXPECT_TRUE(queue(e, ack));
+  EXPECT_TRUE(CapAckExpediter::moved_ahead(*ack));
+  queued.push_back(ack);
+
+  // an answer that stays in order
+  e.revoke_sent(CLIENT, inodeno_t(0x200), 5);
+  auto kept = caps_msg(inodeno_t(0x200), 5);
+  EXPECT_FALSE(queue(e, kept));
+  EXPECT_FALSE(CapAckExpediter::moved_ahead(*kept));
+  queued.push_back(kept);
+
+  // a renewal behind the queued messages is moved ahead
+  auto renew = session_msg(CEPH_SESSION_REQUEST_RENEWCAPS);
+  EXPECT_TRUE(queue(e, renew));
+  EXPECT_TRUE(CapAckExpediter::moved_ahead(*renew));
+
+  // with nothing queued, a renewal stays in order
+  for (const auto &m : queued)
+    e.dispatched(m);
+  auto later = session_msg(CEPH_SESSION_REQUEST_RENEWCAPS);
+  EXPECT_FALSE(queue(e, later));
+  EXPECT_FALSE(CapAckExpediter::moved_ahead(*later));
+
+  // nor is anything marked while the option is off
+  e.set_enabled(false);
+  e.revoke_sent(CLIENT, inodeno_t(0x300), 5);
+  auto off = caps_msg(inodeno_t(0x300), 5);
+  EXPECT_FALSE(queue(e, off));
+  EXPECT_FALSE(CapAckExpediter::moved_ahead(*off));
+}
