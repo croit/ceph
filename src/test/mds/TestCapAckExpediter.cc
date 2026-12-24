@@ -48,8 +48,10 @@ ConnectionRef new_connection()
 // one open connection per client
 const ConnectionRef &connection_of(int64_t client)
 {
-  static std::map<int64_t, ConnectionRef> cons;
-  auto &con = cons[client];
+  // Never destroyed: the connections refer to g_ceph_context, which main()
+  // releases before static objects are destroyed.
+  static auto *cons = new std::map<int64_t, ConnectionRef>;
+  auto &con = (*cons)[client];
   if (!con)
     con = new_connection();
   return con;
