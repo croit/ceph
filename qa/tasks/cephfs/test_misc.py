@@ -248,6 +248,31 @@ class TestMisc(CephFSTestCase):
         info = self.fs.mds_asok(['dump', 'inode', hex(ino)])
         self.assertEqual(info['path'], "/foo")
 
+    def test_dump_inode_empty_xattr(self):
+        """
+        Dumping an inode that has an xattr with an empty value must not
+        crash the MDS. The value only lacks a buffer once it has been
+        decoded, so restart the MDS to replay the inode from the journal
+        before dumping it.
+        """
+        self.mount_a.run_shell(["mkdir", "-p", "foo"])
+        self.mount_a.run_shell(["touch", "foo/bar"])
+        self.mount_a.setfattr("foo/bar", "user.empty", "")
+        ino = self.mount_a.path_to_ino("foo/bar")
+
+        self.mount_a.umount_wait()
+        self.fs.rank_fail()
+        self.fs.wait_for_daemons()
+        self.mount_a.mount_wait()
+        self.mount_a.run_shell(["stat", "foo/bar"])
+
+        info = self.fs.mds_asok(['dump', 'inode', str(ino)])
+        self.assertEqual(info['path'], "/foo/bar")
+        xattrs = {x['key']: x['val'] for x in info['xattrs']}
+        self.assertEqual(xattrs.get('user.empty'), "")
+        self.fs.mds_asok(['dump', 'tree', '/foo'])
+        self.fs.mds_asok(['dump', 'cache'])
+
     def test_dump_dir(self):
         self.mount_a.run_shell(["mkdir", "-p", "foo/bar"])
         dirs = self.fs.mds_asok(['dump', 'dir', '/foo'])
