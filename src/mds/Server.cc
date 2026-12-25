@@ -11869,6 +11869,15 @@ bool Server::build_snap_diff(
       dout(20) << __func__ << " not in range, skipping" << dendl;
       continue;
     }
+    // Created after snapid_prev and gone before snapid: in neither snapshot,
+    // so not part of the diff.  Leave it out before resolving a remote link.
+    // Its inode is not needed, and may already be purged if no snapshot
+    // covers the dentry any more; opening it would then report the link as
+    // damaged.
+    if (dn->first > snapid_prev && dn->last < snapid) {
+      dout(20) << __func__ << " skipping inner " << *dn << dendl;
+      continue;
+    }
 
     CInode* in = dnl->get_inode();
     if (in && in->ino() == CEPH_INO_CEPH)
@@ -11917,9 +11926,7 @@ bool Server::build_snap_diff(
 
     utime_t mtime = in->get_inode()->mtime;
     SnapdiffEntryInfo current{dn, in, true, mtime};
-    if (dn->first > snapid_prev && dn->last < snapid) {
-      continue;
-    } else if (dn->first <= snapid_prev && dn->last >= snapid) {
+    if (dn->first <= snapid_prev && dn->last >= snapid) {
       if (in->is_dir()) {
         if (!insert_current(current)) {
           return false;
