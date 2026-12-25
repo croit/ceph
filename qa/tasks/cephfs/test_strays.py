@@ -974,6 +974,74 @@ touch pin/placeholder
         self.assertEqual(
             [k for k in self.fs.list_dirfrag(d_ino) if k in snap_keys], [])
 
+    def test_snapdiff_stale_remote_snap_dentry(self):
+        """
+        That a snapdiff does not open the inode of a remote snap dentry that
+        is in neither of its snapshots, and so does not report a purged
+        hard-linked file as damaged.
+
+        Unlinking a hard link while a snapshot covers it leaves a remote snap
+        dentry (<name>_<snapid>) in the parent dirfrag.  Once that snapshot is
+        removed and the file's last link is gone, the file is purged, but the
+        cached dentry stays.  A snapdiff between a snapshot taken before the
+        link was made and one taken after it was removed used to open that
+        dentry's inode before leaving the dentry out of the diff: the open
+        failed with ESTALE and a backtrace damage entry was recorded for a
+        file that no snapshot needs.
+        """
+        self.fs.set_allow_new_snaps(True)
+
+        self.mount_a.run_shell(["mkdir", "-p", "p/a", "p/d"])
+        self.mount_a.run_shell(["mkdir", "p/.snap/before"])
+
+        # Hold the file open, so that its stray stays in cache until the
+        # snapshot covering the link is gone.
+        p = self.mount_a.open_background("p/a/f")
+        ino = self.mount_a.path_to_ino("p/a/f")
+        self.mount_a.run_shell(["ln", "p/a/f", "p/d/f"])
+        self.mount_a.run_shell(["mkdir", "p/.snap/covering"])
+        self.mount_a.run_shell(["rm", "p/d/f"])
+        self.mount_a.run_shell(["rm", "p/a/f"])
+        self.mount_a.run_shell(["mkdir", "p/.snap/after"])
+        self.mount_a.run_shell(["rmdir", "p/.snap/covering"])
+
+        # The last reference goes: the file is purged.
+        self.mount_a.kill_background(p)
+        self.wait_until_equal(
+            lambda: self.get_mdc_stat("num_strays"),
+            expect_val=0, timeout=60
+        )
+        # The head object, which holds the backtrace, is gone (a clone for a
+        # later snapshot may stay).
+        data_pool = self.fs.get_data_pool_name()
+        head_obj = "{0:x}.00000000".format(ino)
+
+        def head_gone():
+            try:
+                self.fs.rados(["stat", head_obj], pool=data_pool)
+            except CommandFailedError:
+                return True
+            return False
+        self.wait_until_true(head_gone, timeout=60)
+
+        diff = self.mount_a.run_python(dedent("""
+            import cephfs as libcephfs
+            fs = libcephfs.LibCephFS(conffile='')
+            fs.mount()
+            h = fs.opensnapdiff("/p", "d", "before", "after")
+            while True:
+                e = h.readdir()
+                if e is None:
+                    break
+                print(e.d_name.decode())
+            h.close()
+            fs.unmount()
+            """))
+        log.info(f"snapdiff: {diff!r}")
+        self.assertNotIn("f", diff.split())
+
+        self.assertEqual(self.fs.rank_tell(["damage", "ls"]), [])
+
     def test_fancy_layout(self):
         """
         purge stray file with fancy layout
