@@ -59,6 +59,10 @@ private:
   /* advisory CLIENT_CAPS_* flags to send to mds */
   uint32_t flags = 0;
 
+  // Not encoded: the MDS handles this message before its turn in the queue
+  // (see CapAckExpediter).
+  mutable bool handled_early = false;
+
   std::vector<uint8_t> fscrypt_auth;
   std::vector<uint8_t> fscrypt_file;
 

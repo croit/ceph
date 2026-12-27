@@ -974,11 +974,43 @@ void MDSDaemon::ms_fast_preprocess2(const ref_t<Message> &m)
   cap_ack_expediter.preprocess(m);
 }
 
+/*
+ * Handle what has to come before the next message with the extended rules of
+ * CapAckExpediter.  What is not handled here waits for its turn in the queue.
+ */
+void MDSDaemon::handle_early_cap_messages()
+{
+  ceph_assert(ceph_mutex_is_locked_by_me(mds_lock));
+  if (stopping || !mds_rank)
+    return;
+  CapAckExpediter::EarlyItem item;
+  for (int n = 0; mds_rank->can_handle_early(); n++) {
+    // First the messages about caps that were deferred and can go on now.
+    mds_rank->finish_deferred_caps();
+    if (n == CapAckExpediter::max_early || !mds_rank->can_handle_early() ||
+	!cap_ack_expediter.has_early() || !cap_ack_expediter.next_early(item))
+      break;
+    mds_rank->handle_early(item);
+  }
+}
+
 bool MDSDaemon::ms_dispatch2(const ref_t<Message> &m)
 {
   dout(25) << __func__ << ": processing " << m << dendl;
-  cap_ack_expediter.dispatched(m);
+  const bool extended = cap_ack_expediter.may_be_extended();
+  bool handled = false;
+  if (!extended)
+    handled = cap_ack_expediter.dispatched(m);
   std::lock_guard l(mds_lock);
+  if (extended) {
+    handle_early_cap_messages();
+    handled = cap_ack_expediter.dispatched(m);
+  }
+  if (handled) {
+    if (!stopping && mds_rank)
+      mds_rank->skip_early(m);
+    return true;
+  }
   if (stopping) {
     return false;
   }
@@ -1080,10 +1112,12 @@ bool MDSDaemon::ms_handle_reset(Connection *con)
     if (session->is_closed()) {
       dout(3) << "ms_handle_reset closing connection for session " << session->info.inst << dendl;
       con->mark_down();
+      cap_ack_expediter.connection_closed(con);
       con->set_priv(nullptr);
     }
   } else {
     con->mark_down();
+    cap_ack_expediter.connection_closed(con);
   }
   return false;
 }
@@ -1108,6 +1142,7 @@ void MDSDaemon::ms_handle_remote_reset(Connection *con)
     if (session->is_closed()) {
       dout(3) << "ms_handle_remote_reset closing connection for session " << session->info.inst << dendl;
       con->mark_down();
+      cap_ack_expediter.connection_closed(con);
       con->set_priv(nullptr);
     }
   }

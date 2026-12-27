@@ -1002,6 +1002,8 @@ void Server::_session_logged(Session *session, uint64_t state_seq, bool open, ve
       // destroy session, close connection
       if (session->get_connection()) {
         session->get_connection()->mark_down();
+	if (auto e = mds->get_cap_ack_expediter(); e)
+	  e->connection_closed(session->get_connection().get());
         mds->sessionmap.set_state(session, Session::STATE_CLOSED);
         session->set_connection(nullptr);
       }
@@ -2641,8 +2643,10 @@ void Server::handle_client_request(const cref_t<MClientRequest> &req)
   //  (only if NOT replay!)
   if (!req->releases.empty() && req->is_a_client() && !req->is_replay()) {
     client_t client = req->get_source().num();
+    unsigned i = 0;
     for (const auto &r : req->releases) {
-      mds->locker->process_request_cap_release(mdr, client, r.item, r.dname);
+      mds->locker->process_request_cap_release(mdr, client, r.item, r.dname,
+					       req->is_release_handled(i++));
     }
     req->releases.clear();
   }

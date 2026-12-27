@@ -143,6 +143,7 @@ class MDSDaemon : public Dispatcher {
 
   // Moves clients' answers to cap revokes ahead of their queued messages.
   CapAckExpediter cap_ack_expediter;
+  void handle_early_cap_messages();
 
   // tick and other timer fun
   Context *tick_event = nullptr;

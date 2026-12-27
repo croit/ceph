@@ -50,6 +50,34 @@ public:
   void tick();
   void handle_conf_change(const std::set<std::string>& changed);
 
+  // Releases of caps that are handled before the message they came with, see
+  // CapAckExpediter.
+  void handle_early_cap_release(client_t client,
+				const ceph_mds_cap_item &item,
+				epoch_t osd_epoch_barrier);
+  void handle_early_request_release(client_t client,
+				    const ceph_mds_request_release &item,
+				    epoch_t osd_epoch_barrier);
+  // Messages about caps wait for their inode to unfreeze, or did and were not
+  // handled yet.
+  bool has_deferred_caps() const {
+    return num_deferred_caps > 0;
+  }
+  // for as long as one of them waits
+  class DeferredCaps {
+  public:
+    explicit DeferredCaps(Locker *l) : count(l->num_deferred_caps) {
+      ++count;
+    }
+    ~DeferredCaps() {
+      --count;
+    }
+    DeferredCaps(const DeferredCaps&) = delete;
+    DeferredCaps& operator=(const DeferredCaps&) = delete;
+  private:
+    int &count;
+  };
+
   // journal the client writeable range removals collected so far
   void flush_client_range_trims();
 
@@ -142,8 +170,9 @@ public:
   // process_request_cap_release to preserve ordering.
   bool should_defer_client_cap_frozen(CInode *in);
 
+  // caps_handled: only the dentry lease is left to be released
   void process_request_cap_release(MDRequestRef& mdr, client_t client, const ceph_mds_request_release& r,
-				   std::string_view dname);
+				   std::string_view dname, bool caps_handled=false);
 
   void kick_cap_releases(MDRequestRef& mdr);
   void kick_issue_caps(CInode *in, client_t client, ceph_seq_t seq);
@@ -228,6 +257,7 @@ protected:
 		      const ref_t<MClientCaps> &ack, bool *need_flush=NULL);
   void handle_client_cap_release(const cref_t<MClientCapRelease> &m);
   void _do_cap_release(client_t client, inodeno_t ino, uint64_t cap_id, ceph_seq_t mseq, ceph_seq_t seq);
+  void note_revoke_done(CInode *in, const Capability *cap);
   void caps_tick();
 
   bool local_wrlock_start(LocalLockC *lock, MDRequestRef& mut);
@@ -283,6 +313,8 @@ private:
   MDSRank *mds;
   MDCache *mdcache;
   xlist<ScatterLock*> updated_filelocks;
+
+  int num_deferred_caps = 0;
 
   // Client writeable range removals not journaled yet.  The mutation holds
   // a pin, an auth pin and a filelock wrlock on each inode until its

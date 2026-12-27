@@ -93,6 +93,10 @@ void Locker::handle_conf_change(const std::set<std::string>& changed)
   if (changed.count("mds_cap_revoke_ack_expedite") && mds->get_cap_ack_expediter())
     mds->get_cap_ack_expediter()->set_enabled(
       g_conf().get_val<bool>("mds_cap_revoke_ack_expedite"));
+  if (changed.count("mds_cap_revoke_ack_expedite_extended") &&
+      mds->get_cap_ack_expediter())
+    mds->get_cap_ack_expediter()->set_extended(
+      g_conf().get_val<bool>("mds_cap_revoke_ack_expedite_extended"));
   if (num_pending_range_trims > 0 &&
       (range_trim_batch == 0 || num_pending_range_trims >= range_trim_batch))
     flush_client_range_trims();
@@ -3349,6 +3353,13 @@ bool Locker::should_defer_client_cap_frozen(CInode *in)
   return false;
 }
 
+class C_Locker_RetryClientCaps : public C_MDS_RetryMessage {
+  Locker::DeferredCaps deferred;
+public:
+  C_Locker_RetryClientCaps(MDSRank *mds, Locker *l, const cref_t<MClientCaps> &m) :
+    C_MDS_RetryMessage(mds, m), deferred(l) {}
+};
+
 void Locker::handle_client_caps(const cref_t<MClientCaps> &m)
 {
   client_t client = m->get_source().num();
@@ -3492,7 +3503,7 @@ void Locker::handle_client_caps(const cref_t<MClientCaps> &m)
   // freezing|frozen?
   if (should_defer_client_cap_frozen(head_in)) {
     dout(7) << "handle_client_caps freezing|frozen on " << *head_in << dendl;
-    head_in->add_waiter(CInode::WAIT_UNFREEZE, new C_MDS_RetryMessage(mds, m));
+    head_in->add_waiter(CInode::WAIT_UNFREEZE, new C_Locker_RetryClientCaps(mds, this, m));
     return;
   }
   if (ceph_seq_cmp(m->get_mseq(), cap->get_mseq()) < 0) {
@@ -3590,6 +3601,7 @@ void Locker::handle_client_caps(const cref_t<MClientCaps> &m)
     }
     
     int revoked = cap->confirm_receipt(m->get_seq(), caps, m->get_issue_seq());
+    note_revoke_done(in, cap);
     dout(10) << " follows " << follows
 	     << " retains " << ccap_string(m->get_caps())
 	     << " dirty " << ccap_string(dirty)
@@ -3676,9 +3688,10 @@ void Locker::handle_client_caps(const cref_t<MClientCaps> &m)
 class C_Locker_RetryRequestCapRelease : public LockerContext {
   client_t client;
   ceph_mds_request_release item;
+  Locker::DeferredCaps deferred;
 public:
   C_Locker_RetryRequestCapRelease(Locker *l, client_t c, const ceph_mds_request_release& it) :
-    LockerContext(l), client(c), item(it) { }
+    LockerContext(l), client(c), item(it), deferred(l) { }
   void finish(int r) override {
     string dname;
     MDRequestRef null_ref;
@@ -3687,7 +3700,7 @@ public:
 };
 
 void Locker::process_request_cap_release(MDRequestRef& mdr, client_t client, const ceph_mds_request_release& item,
-					 std::string_view dname)
+					 std::string_view dname, bool caps_handled)
 {
   inodeno_t ino = (uint64_t)item.ino;
   uint64_t cap_id = item.cap_id;
@@ -3722,6 +3735,9 @@ void Locker::process_request_cap_release(MDRequestRef& mdr, client_t client, con
     }
   }
 
+  if (caps_handled)
+    return;
+
   Capability *cap = in->get_client_cap(client);
   if (!cap)
     return;
@@ -3753,6 +3769,7 @@ void Locker::process_request_cap_release(MDRequestRef& mdr, client_t client, con
     caps &= cap->issued();
   }
   int revoked = cap->confirm_receipt(seq, caps, item.issue_seq);
+  note_revoke_done(in, cap);
   if (revoked & CEPH_CAP_ANY_DIR_OPS)
     eval_lock_caches(cap);
 
@@ -4286,10 +4303,11 @@ class C_Locker_RetryCapRelease : public LockerContext {
   uint64_t cap_id;
   ceph_seq_t migrate_seq;
   ceph_seq_t issue_seq;
+  Locker::DeferredCaps deferred;
 public:
   C_Locker_RetryCapRelease(Locker *l, client_t c, inodeno_t i, uint64_t id,
 			   ceph_seq_t mseq, ceph_seq_t seq) :
-    LockerContext(l), client(c), ino(i), cap_id(id), migrate_seq(mseq), issue_seq(seq) {}
+    LockerContext(l), client(c), ino(i), cap_id(id), migrate_seq(mseq), issue_seq(seq), deferred(l) {}
   void finish(int r) override {
     locker->_do_cap_release(client, ino, cap_id, migrate_seq, issue_seq);
   }
@@ -4328,10 +4346,61 @@ void Locker::_do_cap_release(client_t client, inodeno_t ino, uint64_t cap_id,
     dout(7) << " issue_seq " << seq << " < " << cap->get_last_issue() << dendl;
     // clean out any old revoke history
     cap->clean_revoke_from(seq);
+    note_revoke_done(in, cap);
     eval_cap_gather(in);
     return;
   }
   remove_client_cap(in, cap);
+}
+
+// CapAckExpediter has to know when a client has answered all revokes of a cap.
+void Locker::note_revoke_done(CInode *in, const Capability *cap)
+{
+  if (auto e = mds->get_cap_ack_expediter(); e && !cap->revoking())
+    e->revoke_done(cap->get_client(), in->ino());
+}
+
+// as in handle_client_cap_release()
+static void note_osd_epoch_barrier(MDSRank *mds, epoch_t barrier)
+{
+  if (barrier && !mds->objecter->have_map(barrier))
+    mds->objecter->set_epoch_barrier(barrier);
+  if (mds->get_osd_epoch_barrier() < barrier)
+    mds->set_osd_epoch_barrier(barrier);
+}
+
+/*
+ * One item of a cap release message that is still queued.  It is handled
+ * once more with its message, see CapAckExpediter.
+ */
+void Locker::handle_early_cap_release(client_t client,
+				      const ceph_mds_cap_item &item,
+				      epoch_t osd_epoch_barrier)
+{
+  const inodeno_t ino((uint64_t)item.ino);
+  dout(10) << __func__ << " client." << client << " ino " << ino << dendl;
+  note_osd_epoch_barrier(mds, osd_epoch_barrier);
+  _do_cap_release(client, ino, item.cap_id, item.migrate_seq, item.seq);
+}
+
+/*
+ * A release embedded in a request that is still queued.
+ */
+void Locker::handle_early_request_release(client_t client,
+					  const ceph_mds_request_release &item,
+					  epoch_t osd_epoch_barrier)
+{
+  const inodeno_t ino((uint64_t)item.ino);
+  dout(10) << __func__ << " client." << client << " ino " << ino << dendl;
+  note_osd_epoch_barrier(mds, osd_epoch_barrier);
+  MDRequestRef null_ref;
+  process_request_cap_release(null_ref, client, item, "");
+
+  // The request will not do that when it is done, see kick_cap_releases().
+  CInode *in = mdcache->get_inode(ino);
+  Capability *cap = in ? in->get_client_cap(client) : nullptr;
+  if (cap && (cap->wanted() & ~cap->pending()))
+    kick_issue_caps(in, client, cap->get_last_seq());
 }
 
 void Locker::remove_client_cap(CInode *in, Capability *cap, bool kill)
@@ -4353,6 +4422,8 @@ void Locker::remove_client_cap(CInode *in, Capability *cap, bool kill)
 
   bool notable = cap->is_notable();
   in->remove_client_cap(client);
+  if (auto e = mds->get_cap_ack_expediter(); e)
+    e->revoke_done(client, in->ino());
   if (!notable)
     return;
 

@@ -1610,6 +1610,37 @@ options:
   - mds
   flags:
   - runtime
+- name: mds_cap_revoke_ack_expedite_extended
+  type: bool
+  level: advanced
+  desc: handle all of what a client has queued about an inode before its other
+    messages while the MDS waits for the client's answer to a cap revoke
+  long_desc: With mds_cap_revoke_ack_expedite alone, a client's answer to a cap
+    revoke still waits behind the messages that the client has queued if it
+    flushes dirty metadata, if an older message about the same inode is queued,
+    or if the client has dropped the inode and gives the cap back in a batched
+    cap release.  With this option the MDS handles the messages about the inode
+    in their order, but before the client's messages about other inodes.
+    Answers to dentry lease revokes are handled ahead of the queue as well.
+    Switch it on if other clients still wait long while one or several clients
+    send bursts of cap messages.  That can be done at any time.  Only what is
+    queued at that moment, and what follows it about the same inodes, still
+    waits for its turn.  The option has no effect if mds_cap_revoke_ack_expedite
+    is off.
+    For this the MDS keeps track of everything that clients have queued, which
+    costs a few percent of its throughput.
+    Some answers still have to wait, for example behind a snapshot flush of the
+    same file, or behind async creates and unlinks in the same directory.  And
+    an answer can only be handled once the MDS has read it from the network.  A
+    burst that exceeds ms_dispatch_throttle_bytes still delays it.
+  default: false
+  services:
+  - mds
+  flags:
+  - runtime
+  see_also:
+  - mds_cap_revoke_ack_expedite
+  - ms_dispatch_throttle_bytes
 - name: mds_dump_cache_threshold_formatter
   type: size
   level: dev

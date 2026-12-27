@@ -29,3 +29,11 @@ add_executable(unittest_mds_cap_ack_expediter
   )
 add_ceph_unittest(unittest_mds_cap_ack_expediter)
 target_link_libraries(unittest_mds_cap_ack_expediter mds global ${BLKID_LIBRARIES})
+
+# unittest_mds_cap_ack_order
+add_executable(unittest_mds_cap_ack_order
+  TestCapAckOrder.cc
+  $<TARGET_OBJECTS:unit-main>
+  )
+add_ceph_unittest(unittest_mds_cap_ack_order)
+target_link_libraries(unittest_mds_cap_ack_order mds global ${BLKID_LIBRARIES})

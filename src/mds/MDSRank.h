@@ -33,6 +33,7 @@
 #include "messages/MMDSMap.h"
 
 #include "Beacon.h"
+#include "CapAckExpediter.h"
 #include "DamageTable.h"
 #include "MDSMap.h"
 #include "SessionMap.h"
@@ -136,7 +137,6 @@ namespace ceph {
   struct heartbeat_handle_d;
 }
 
-class CapAckExpediter;
 class Locker;
 class MDCache;
 class MDLog;
@@ -742,6 +742,11 @@ public:
 
   // Call into me from MDS::ms_dispatch
   bool ms_dispatch(const cref_t<Message> &m);
+  // for the extended rules of CapAckExpediter
+  bool can_handle_early() const;
+  void finish_deferred_caps();
+  void handle_early(const CapAckExpediter::EarlyItem &item);
+  void skip_early(const cref_t<Message> &m);
 };
 
 #endif // MDS_RANK_H_

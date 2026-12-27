@@ -109,6 +109,11 @@ public:
   /* XXX HACK */
   mutable bool queued_for_replay = false;
 
+  // Not encoded: the MDS has handled what these releases say about the caps
+  // already (see CapAckExpediter).  One bit each.
+  mutable uint32_t handled_releases = 0;
+  static constexpr unsigned MAX_HANDLED_RELEASES = 32;
+
 protected:
   // cons
   MClientRequest()
@@ -217,6 +222,11 @@ public:
   std::string_view get_alternate_name() const { return std::string_view(alternate_name); }
 
   int get_dentry_wanted() const { return get_flags() & CEPH_MDS_FLAG_WANT_DENTRY; }
+
+  void mark_release_handled(unsigned i) const { handled_releases |= 1u << i; }
+  bool is_release_handled(unsigned i) const {
+    return i < MAX_HANDLED_RELEASES && (handled_releases & (1u << i));
+  }
 
   void mark_queued_for_replay() const { queued_for_replay = true; }
   bool is_queued_for_replay() const { return queued_for_replay; }

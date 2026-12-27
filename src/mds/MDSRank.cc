@@ -1601,6 +1601,60 @@ void MDSRank::set_cap_ack_expediter(CapAckExpediter *e)
   cap_ack_expediter = e;
   cap_ack_expediter->set_enabled(
     g_conf().get_val<bool>("mds_cap_revoke_ack_expedite"));
+  cap_ack_expediter->set_extended(
+    g_conf().get_val<bool>("mds_cap_revoke_ack_expedite_extended"));
+}
+
+/*
+ * Whether a message that is handled before its turn would be handled like one
+ * that is dispatched now, see _dispatch(): the MDS must not be laggy, or have
+ * messages left that it deferred for that.
+ */
+bool MDSRankDispatcher::can_handle_early() const
+{
+  return (is_active() || is_stopping()) && !beacon.is_laggy() &&
+    waiting_for_nolaggy.empty();
+}
+
+/*
+ * Messages about caps that were deferred until their inode unfreezes are
+ * retried from the finished queue.  If the inode was unfrozen by another
+ * thread, they may still be there when the next message is dispatched.
+ */
+void MDSRankDispatcher::finish_deferred_caps()
+{
+  if (locker->has_deferred_caps() && !finished_queue.empty())
+    _advance_queues();
+}
+
+void MDSRankDispatcher::handle_early(const CapAckExpediter::EarlyItem &item)
+{
+  switch (item.kind) {
+  case CapAckExpediter::EarlyItem::UPDATE:
+    ms_dispatch(item.m);
+    break;
+  case CapAckExpediter::EarlyItem::RELEASE:
+    locker->handle_early_cap_release(
+      item.client, static_cast<const MClientCapRelease&>(*item.m).
+      caps[item.index], item.osd_epoch_barrier);
+    break;
+  case CapAckExpediter::EarlyItem::REQUEST_RELEASE:
+    locker->handle_early_request_release(
+      item.client, static_cast<const MClientRequest&>(*item.m).
+      releases[item.index].item, item.osd_epoch_barrier);
+    break;
+  }
+  heartbeat_reset();
+}
+
+/*
+ * A message that was handled early has its turn.  All that is left to do is the
+ * journal flush that a sync() of the client waits for.
+ */
+void MDSRankDispatcher::skip_early(const cref_t<Message> &m)
+{
+  if ((is_active() || is_stopping()) && CapAckExpediter::is_sync_update(*m))
+    mdlog->flush();
 }
 
 void MDSRank::request_state(MDSMap::DaemonState s)
@@ -3965,6 +4019,7 @@ const char** MDSRankDispatcher::get_tracked_conf_keys() const
     "mds_traverse_drop_locks_for_lock_cache",
     "mds_skip_purging_remote_links",
     "mds_cap_revoke_ack_expedite",
+    "mds_cap_revoke_ack_expedite_extended",
     "mds_inject_client_caps_delay",
     NULL
   };
