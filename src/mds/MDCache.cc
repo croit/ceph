@@ -1561,7 +1561,14 @@ CInode *MDCache::cow_inode(CInode *in, snapid_t last)
     ceph_assert(head_in);
     auto ret = head_in->split_need_snapflush(oldin, in);
     if (ret.first) {
-      oldin->client_snap_caps = in->client_snap_caps;
+      // Wait for the clients that still have to flush for a snapshot of oldin.
+      // in->client_snap_caps can have others, whose flush is being journaled.
+      // That was for in, and it would not remove them from oldin.
+      const auto &need = head_in->client_need_snapflush;
+      for (auto p = need.lower_bound(oldin->first);
+	   p != need.end() && p->first <= oldin->last;
+	   ++p)
+	oldin->client_snap_caps.insert(p->second.begin(), p->second.end());
       if (!oldin->client_snap_caps.empty()) {
 	for (int i = 0; i < num_cinode_locks; i++) {
 	  SimpleLock *lock = oldin->get_lock(cinode_lock_info[i].lock);
