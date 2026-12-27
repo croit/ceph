@@ -1654,13 +1654,15 @@ bool Locker::rdlock_start(SimpleLock *lock, MDRequestRef& mut, bool as_anon)
     if (in && !in->is_head() && in->is_auth() &&
 	lock->get_state() == LOCK_SNAP_SYNC) {
       // okay, we actually need to kick the head's lock to get ourselves synced up.
+      //
+      // The head gets unpinned when the last snapflush starts.  It might be
+      // gone before that finishes, and then there is nothing to kick.
       CInode *head = mdcache->get_inode(in->ino());
-      ceph_assert(head);
-      SimpleLock *hlock = head->get_lock(CEPH_LOCK_IFILE);
-      if (hlock->get_state() == LOCK_SYNC)
+      SimpleLock *hlock = head ? head->get_lock(CEPH_LOCK_IFILE) : nullptr;
+      if (hlock && hlock->get_state() == LOCK_SYNC)
 	hlock = head->get_lock(lock->get_type());
 
-      if (hlock->get_state() != LOCK_SYNC) {
+      if (hlock && hlock->get_state() != LOCK_SYNC) {
 	dout(10) << "rdlock_start trying head inode " << *head << dendl;
 	if (!rdlock_start(hlock, mut, true)) // ** as_anon, no rdlock on EXCL **
 	  return false;
