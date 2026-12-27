@@ -4015,7 +4015,24 @@ void Locker::_do_snap_update(CInode *in, snapid_t snap, int dirty, snapid_t foll
     le->metablob.add_client_flush(metareqid_t(m->get_source(), ack->get_client_tid()),
 				  ack->get_oldest_flush_tid());
 
-  mds->mdlog->submit_entry(le, new C_Locker_FileUpdate_finish(this, in, mut, UPDATE_SNAPFLUSH,
+  // Nobody may read this inode until the client has flushed for all snapshots
+  // that it serves.  With this it is done, unless another flush is to follow.
+  unsigned flags = UPDATE_SNAPFLUSH;
+  if (!in->is_head()) {
+    CInode *head = mdcache->get_inode(in->ino());
+    Capability *cap = head->get_client_cap(client);
+    if (cap && (cap->issued() & CEPH_CAP_ANY_WR)) {
+      const auto &need = head->client_need_snapflush;
+      for (auto p = need.upper_bound(snap);
+	   p != need.end() && p->first <= in->last;
+	   ++p) {
+	if (p->second.count(client))
+	  flags = 0;
+      }
+    }
+  }
+
+  mds->mdlog->submit_entry(le, new C_Locker_FileUpdate_finish(this, in, mut, flags,
 							      ack, client));
 }
 
