@@ -4219,9 +4219,12 @@ void Server::handle_client_getattr(MDRequestRef& mdr, bool is_lookup)
     // clients do stat(2) and there are writers.
     // The downside of this optimization is that mds may not issue Fs caps along
     // with getattr reply. Client may need to send more getattr requests.
+    // For a snapshot it is not enough to know the size: the client may have to
+    // flush for that.
     if (mdr->is_rdlocked(&ref->filelock)) {
       lov.add_rdlock(&ref->filelock);
-    } else if (ref->filelock.is_stable() ||
+    } else if (mdr->snapid != CEPH_NOSNAP ||
+	       ref->filelock.is_stable() ||
 	       ref->filelock.get_num_wrlocks() > 0 ||
 	       !ref->filelock.can_read(mdr->get_client())) {
       /* Since we're taking advantage of an optimization here:

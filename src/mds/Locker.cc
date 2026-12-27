@@ -1644,7 +1644,11 @@ bool Locker::rdlock_start(SimpleLock *lock, MDRequestRef& mut, bool as_anon)
 
   while (1) {
     // can read?  grab ref.
-    if (lock->can_rdlock(client)) {
+    // as_anon => the caller wants SYNC.  XSYN allows rdlocks, too, but there
+    // the loner may still buffer writes, and nothing makes it flush them.
+    bool unflushed = as_anon && (lock->get_state() == LOCK_XSYN ||
+				 lock->get_state() == LOCK_XSYN_SYNC);
+    if (!unflushed && lock->can_rdlock(client)) {
       lock->get_rdlock();
       mut->emplace_lock(lock, MutationImpl::LockOp::RDLOCK);
       return true;
