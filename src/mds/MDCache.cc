@@ -1744,6 +1744,21 @@ void MDCache::journal_cow_dentry(MutationImpl *mut, EMetaBlob *metablob,
 
     if (!realm->has_snaps_in_range(oldfirst, follows)) {
       dout(10) << "journal_cow_dentry no snapshot follows " << follows << " on " << *dn << dendl;
+      CInode *head_in = nullptr;
+      if (in && in->last != CEPH_NOSNAP)
+	head_in = get_inode(in->ino());
+      if (head_in) {
+	// A client may still have to flush for a snapshot that has been removed.
+	// Then pick_inode_snap() must find the inode that is pinned for that.
+	const auto &need = head_in->client_need_snapflush;
+	auto p = need.lower_bound(oldfirst);
+	if (p != need.end() && p->first <= follows) {
+	  dout(10) << " client(s) " << p->second << " have to flush for "
+		   << p->first << ", keeping first " << oldfirst << dendl;
+	  dn->first = oldfirst;
+	  return;
+	}
+      }
       if (in)
 	in->first = follows+1;
       return;
