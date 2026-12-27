@@ -3742,9 +3742,11 @@ CInode* Server::rdlock_path_pin_ref(MDRequestRef& mdr,
   // traverse
   CF_MDS_RetryRequestFactory cf(mdcache, mdr, true);
   int flags = 0;
+  CInode *last_ref = nullptr;
   if (refpath.is_last_snap()) {
     if (!no_want_auth)
       want_auth = true;
+    last_ref = mdr->in[0];
   } else {
     if (!no_want_auth && forward_all_requests_to_auth)
       want_auth = true;
@@ -3773,6 +3775,14 @@ CInode* Server::rdlock_path_pin_ref(MDRequestRef& mdr,
   }
   CInode *ref = mdr->in[0];
   dout(10) << "ref is " << *ref << dendl;
+
+  if (last_ref && last_ref != ref && !mdr->locks.empty()) {
+    // The snapshot has got an inode of its own since the last attempt.  We may
+    // have to wait until clients have flushed for that, and they must be able to
+    // do so.  Do not keep locks on the inode that we had, usually the live one.
+    dout(10) << " was " << *last_ref << ", dropping its locks" << dendl;
+    mds->locker->drop_locks(mdr.get());
+  }
 
   if (want_auth) {
     // auth_pin?
