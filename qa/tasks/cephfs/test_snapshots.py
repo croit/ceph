@@ -1,8 +1,11 @@
 import errno
 import logging
+import os
 import signal
+import time
 from textwrap import dedent
 from tasks.cephfs.cephfs_test_case import CephFSTestCase
+from tasks.cephfs.fuse_mount import FuseMount
 from teuthology.orchestra.run import Raw
 from teuthology.exceptions import CommandFailedError
 
@@ -645,3 +648,334 @@ class TestMonSnapsAndFsPools(CephFSTestCase):
         ret = self.get_ceph_cmd_result(args=base_cmd, check_status=False)
         base_cmd = 'osd pool delete test_metadata_pool'
         ret = self.get_ceph_cmd_result(args=base_cmd, check_status=False)
+
+
+class TestSnapFlush(CephFSTestCase):
+    """
+    What clients see of a file and of its snapshots, when a client still has to
+    flush metadata for a snapshot, or has just done so.
+    """
+    CLIENTS_REQUIRED = 2
+    MDSS_REQUIRED = 1
+
+    def setUp(self):
+        super().setUp()
+        self._stopped = {}
+
+    def tearDown(self):
+        for mount in list(self._stopped):
+            self._resume(mount)
+        super().tearDown()
+
+    def _stop(self, mount):
+        """
+        The client does nothing until _resume(), not even answer the MDS.
+        """
+        pid = None
+        if isinstance(mount, FuseMount):
+            pid = str(mount.get_client_pid())
+            mount.client_remote.run(args=['sudo', 'kill', '-STOP', pid])
+        else:
+            mount.suspend_netns()
+        self._stopped[mount] = pid
+
+    def _resume(self, mount):
+        pid = self._stopped.pop(mount)
+        if pid:
+            mount.client_remote.run(args=['sudo', 'kill', '-CONT', pid])
+        else:
+            mount.resume_netns()
+
+    def _caps(self, mount, path):
+        ino = mount.path_to_ino(path)
+        client_id = int(mount.get_global_id())
+        inode = self.fs.rank_asok(['dump', 'inode', str(ino)])
+        for cap in inode['client_caps']:
+            if cap['client_id'] == client_id:
+                return cap['issued']
+        return ''
+
+    def _filelock(self, mount, path):
+        ino = mount.path_to_ino(path)
+        inode = self.fs.rank_asok(['dump', 'inode', str(ino)])
+        return inode['filelock'].get('state', 'sync')
+
+    def _num_strays(self):
+        return self.fs.rank_asok(['perf', 'dump',
+                                  'mds_cache'])['mds_cache']['num_strays']
+
+    def _open_rdwr(self, mount, path, snap=None):
+        """
+        Hold a file open for writing, until the process is killed.  When snap is
+        there, change the file and flush that.  This does not look up the file,
+        for which the other client would have to give up its caps.
+        """
+        path = os.path.join(mount.hostfs_mntpt, path)
+        snap = snap and os.path.join(os.path.dirname(path), '.snap', snap)
+        p = mount._run_python(dedent(f"""
+            import os, time
+            fd = os.open("{path}", os.O_RDWR)
+            while not os.path.exists("{snap}"):
+                time.sleep(0.2)
+            os.pwrite(fd, b"x", 2)
+            os.fsync(fd)
+            while True:
+                time.sleep(1)
+            """))
+        mount.background_procs.append(p)
+        self.wait_until_true(lambda: 'w' in self._caps(mount, path),
+                             timeout=30)
+        return p
+
+    def _size(self, path, mount=None):
+        """
+        Without waiting for ever if the MDS does not answer.
+        """
+        p = (mount or self.mount_a).run_shell(['stat', '-c', '%s', path],
+                                              wait=False)
+        self.wait_until_true(lambda: p.finished, timeout=60)
+        p.wait()
+        return int(p.stdout.getvalue())
+
+    def _split_snapped_inode(self):
+        """
+        Two clients hold d/f open for writing while two snapshots are taken,
+        and the MDS makes one copy of the inode for both snapshots.  mount_a has
+        nothing to flush for them, so the MDS learns that only when it closes
+        the file.  mount_b has changed the file between the snapshots.  When it
+        flushes that, the MDS splits the copy.
+        """
+        a, b = self.mount_a, self.mount_b
+        a.run_shell(['mkdir', 'd'])
+        a.write_file('d/f', 'x')
+        b.run_shell(['ls', '-l', 'd'])
+        held_a = self._open_rdwr(a, 'd/f', snap='s2')
+        held_b = self._open_rdwr(b, 'd/f')
+        a.run_shell(['mkdir', 'd/.snap/s1'])
+        b.run_python(dedent(f"""
+            import os
+            fd = os.open("{os.path.join(b.hostfs_mntpt, 'd/f')}", os.O_RDWR)
+            os.pwrite(fd, b"x", 1)
+            """))
+        self._stop(b)
+        # mount_a changes the file after this
+        a.run_shell(['mkdir', 'd/.snap/s2'])
+        time.sleep(3)
+        self._resume(b)
+        time.sleep(3)
+        # everything is flushed now
+        a.kill_background(held_a)
+        b.kill_background(held_b)
+
+    def test_read_after_split(self):
+        """
+        That a snapped file can be read when all clients have flushed.
+        """
+        self._split_snapped_inode()
+        for path, size in (('d/f', 3), ('d/.snap/s2/f', 2), ('d/.snap/s1/f', 1)):
+            self.assertEqual(self._size(path), size, path)
+
+    def test_read_after_split_and_unlink(self):
+        """
+        That the MDS survives a look at a snapped file when the live file is
+        gone.
+        """
+        self._split_snapped_inode()
+        gid = self.fs.get_rank()['gid']
+        self.mount_a.run_shell(['rm', 'd/f'])
+        self.wait_until_equal(self._num_strays, expect_val=0, timeout=60)
+        self.assertEqual(self._size('d/.snap/s1/f'), 1)
+        self.assertEqual(self.fs.get_rank()['gid'], gid)
+
+    def test_read_while_writer_may_buffer(self):
+        """
+        That a look into a snapshot makes a writer flush, even if the MDS lets
+        others read the live file while the writer may still buffer changes
+        (state xsyn of the filelock).
+        """
+        a, b = self.mount_a, self.mount_b
+        # Usually the MDS helps a waiting reader after a while.
+        self.config_set('mds', 'mds_freeze_tree_timeout', 3600)
+        a.run_shell(['mkdir', 'd'])
+        for name in ('f', 'g'):
+            b.write_file(f'd/{name}', 'x')
+        b.run_shell(['sync'])
+        # The MDS makes a copy only of the inode that changes later.
+        held = [self._open_rdwr(b, 'd/f'), self._open_rdwr(b, 'd/g', snap='s1')]
+        a.run_shell(['mkdir', 'd/.snap/s1'])
+        time.sleep(3)
+        for name in ('f', 'g'):
+            self.fs.rank_asok(['lock', 'path', '/d/' + name, 'file:r'])
+            self.wait_until_equal(lambda: self._filelock(b, 'd/' + name),
+                                  expect_val='xsyn', timeout=30)
+        for name in ('f', 'g'):
+            p = a.run_shell(['cat', f'd/.snap/s1/{name}'], wait=False)
+            self.wait_until_true(lambda: p.finished, timeout=30)
+            p.wait()
+            self.assertEqual(p.stdout.getvalue(), 'x')
+        for p in held:
+            b.kill_background(p)
+
+    def test_read_when_writer_has_no_file_caps(self):
+        """
+        That a look into a snapshot makes a client flush that has write caps
+        for the mode and the xattrs of the file only, and none for the data.
+        """
+        a, b = self.mount_a, self.mount_b
+        self.config_set('mds', 'mds_freeze_tree_timeout', 3600)
+        a.run_shell(['mkdir', 'd'])
+        b.write_file('d/f', 'x')
+        b.run_shell(['sync'])
+        held = self._open_rdwr(b, 'd/f')
+        a.run_shell(['mkdir', 'd/.snap/s1'])
+        # From now on the filelock is held for reading.  A look into a snapshot
+        # that is still served by the live inode moves it to SYNC.
+        self.fs.rank_asok(['lock', 'path', '/d/f', 'file:r'])
+        self.assertEqual(self._size('d/.snap/s1/f'), 1)
+        time.sleep(1)
+        caps = self._caps(b, 'd/f')
+        self.assertIn('Asx', caps)
+        self.assertNotIn('w', caps)
+        self.assertNotIn('b', caps)
+        a.run_shell(['mkdir', 'd/.snap/s2'])
+        b.run_shell(['chmod', '600', 'd/f'])
+        b.run_shell(['sync'])
+        for name in ('s1', 's2'):
+            self.assertEqual(self._size(f'd/.snap/{name}/f'), 1)
+        b.kill_background(held)
+
+    def test_read_second_of_two_snapshots(self):
+        """
+        That a file in a snapshot has all changes that were made before, also
+        when the client has flushed for an older snapshot only, and the MDS has
+        one inode for both.
+        (Only the kernel client flushes for one after the other, each time when
+        it has written back the data.)
+        """
+        a, b = self.mount_a, self.mount_b
+        size = 64 << 20
+        a.run_shell(['mkdir', 'd'])
+        # The size of the file stays the same.  Otherwise the MDS would change
+        # the inode, and make a copy, after each snapshot.
+        a.run_python(dedent(f"""
+            import os
+            d = "{os.path.join(a.hostfs_mntpt, 'd')}"
+            fd = os.open(d + "/f", os.O_CREAT | os.O_RDWR)
+
+            def write(c, start, end):
+                while start < end:
+                    start += os.pwrite(fd, c * (end - start), start)
+
+            write(b"a", 0, {size})
+            os.fsync(fd)
+            write(b"b", 0, 4096)
+            os.mkdir(d + "/.snap/s1")
+            write(b"c", 4096, {size})
+            os.mkdir(d + "/.snap/s2")
+            """))
+        # this makes the copy of the inode
+        b.run_shell(['chmod', '600', 'd/f'])
+        flush = a.run_shell(['sync', 'd/f'], wait=False)
+        # the end of the file is written back last
+        for snap, rest in (('s2', 'c'), ('s1', 'a')):
+            p = b.run_shell_payload(f"""
+                tail -c 4096 d/.snap/{snap}/f | tr -d {rest} | wc -c
+                head -c 4096 d/.snap/{snap}/f | tr -d b | wc -c
+                wc -c < d/.snap/{snap}/f
+                """)
+            self.assertEqual(p.stdout.getvalue().split(),
+                             ['0', '0', str(size)], snap)
+        flush.wait()
+
+    def test_flush_after_snapshot_is_removed(self):
+        """
+        That the MDS survives when a client that had to flush for a snapshot
+        gives up its caps, but the snapshot has been removed meanwhile.
+        """
+        a, b = self.mount_a, self.mount_b
+        a.run_shell(['mkdir', 'd', 'e'])
+        b.write_file('d/f', 'x')
+        held = self._open_rdwr(b, 'd/f')
+        gid = self.fs.get_rank()['gid']
+        a.run_shell(['mkdir', 'd/.snap/s1', 'e/.snap/s2'])
+        # this makes a copy of the inode, up to the newest snapshot anywhere
+        a.run_shell(['chmod', '600', 'd/f'])
+        b.run_shell(['touch', '-m', '-d', '@1000', 'd/f'])
+        self._stop(b)
+        # After 10 to 15 seconds the MDS asks mount_b to give up its caps.  It
+        # gets that before it hears that the snapshot is gone.
+        time.sleep(20)
+        a.run_shell(['rmdir', 'd/.snap/s1'])
+        self._resume(b)
+        p = a.run_shell(['stat', '-c', '%Y', 'd/f'], wait=False)
+        self.wait_until_true(lambda: p.finished, timeout=60)
+        p.wait()
+        self.assertEqual(int(p.stdout.getvalue()), 1000)
+        self.assertEqual(self.fs.get_rank()['gid'], gid)
+        b.kill_background(held)
+
+    def test_xattr_after_look_into_snapshot(self):
+        """
+        That a client gets the new xattrs of a file, although it has seen them
+        in a snapshot already.
+        """
+        a, b = self.mount_a, self.mount_b
+        b.run_shell(['mkdir', 'd'])
+        b.write_file('d/f', 'x')
+        b.setfattr('d/f', 'user.k', 'old')
+        b.run_shell(['sync'])
+        # A lookup of the file would ask for its xattrs, so do not repeat it.
+        p = a._run_python(dedent(f"""
+            import os, time
+            d = "{os.path.join(a.hostfs_mntpt, 'd')}"
+            f = "/proc/self/fd/%d" % os.open(d + "/f", os.O_PATH)
+            seen = [os.getxattr(f, "user.k")]
+            while not os.path.exists(d + "/.snap/s1"):
+                time.sleep(0.2)
+            seen.append(os.getxattr(d + "/.snap/s1/f", "user.k"))
+            # this gets more caps, also the one to cache xattrs
+            os.open(f, os.O_RDWR)
+            time.sleep(1)
+            seen.append(os.getxattr(f, "user.k"))
+            print(b" ".join(seen).decode())
+            """))
+        time.sleep(2)
+        b.setfattr('d/f', 'user.k', 'new')
+        b.run_shell(['sync'])
+        b.run_shell(['mkdir', 'd/.snap/s1'])
+        p.wait()
+        self.assertEqual(p.stdout.getvalue().split(), ['old', 'new', 'new'])
+
+    def test_xattr_while_snapflush_is_journaled(self):
+        """
+        That a client does not get the old xattrs of a file, and a cap to
+        cache them, while the MDS journals a change that came with a snap flush.
+        (The userspace client changes xattrs with a request; only the kernel
+        client flushes them.)
+        """
+        a, b = self.mount_a, self.mount_b
+        a.run_shell(['mkdir', 'd'])
+        b.write_file('d/f', 'x')
+        b.run_shell(['sync'])
+        for mount in (a, b):
+            mount.run_shell(['ls', '-l', 'd'])
+        # with the file open for writing, b gets the cap to change xattrs
+        p = self._open_rdwr(b, 'd/f')
+        self.assertIsNone(a.getfattr('d/f', 'user.k'))
+        time.sleep(1)
+        b.setfattr('d/f', 'user.k', 'new')
+        self._stop(b)
+        a.run_shell(['mkdir', 'd/.snap/s1'])
+        self.fs.rank_asok(['config', 'set', 'mds_log_pause', 'true'])
+        try:
+            self._resume(b)
+            time.sleep(2)
+            get = a.run_shell(['getfattr', '--only-values', '-n', 'user.k',
+                               'd/f'], wait=False)
+            time.sleep(2)
+        finally:
+            self.fs.rank_asok(['config', 'set', 'mds_log_pause', 'false'])
+        get.wait()
+        self.assertEqual(get.stdout.getvalue(), 'new')
+        self.assertEqual(a.getfattr('d/f', 'user.k'), 'new')
+        b.kill_background(p)
