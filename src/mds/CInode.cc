@@ -3822,7 +3822,11 @@ int CInode::encode_inodestat(bufferlist& bl, Session *session,
   // "fake" a version that is odd (stable) version, +1 if projected.
   version_t version = (oi->version * 2) + is_projected();
 
-  Capability *cap = get_client_cap(client);
+  // The caps are those on the live inode.  If nothing has changed since the
+  // snapshot, this inode is also the one of the snapshot.  But a client treats
+  // the two as different inodes, so what it gets for the snapshot must not
+  // change what we know about its caps.
+  Capability *cap = snapid == CEPH_NOSNAP ? get_client_cap(client) : nullptr;
   bool pfile = filelock.is_xlocked_by_client(client) || get_loner() == client;
   //(cap && (cap->issued() & CEPH_CAP_FILE_EXCL));
   bool pauth = authlock.is_xlocked_by_client(client) || get_loner() == client;
