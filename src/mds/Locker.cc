@@ -4394,6 +4394,10 @@ void Locker::_do_cap_release(client_t client, inodeno_t ino, uint64_t cap_id,
     // clean out any old revoke history
     cap->clean_revoke_from(seq);
     note_revoke_done(in, cap);
+    // see handle_client_caps(): without file write caps, no FLUSHSNAP follows
+    if (!in->client_need_snapflush.empty() &&
+	(cap->issued() & CEPH_CAP_ANY_FILE_WR) == 0)
+      _do_null_snapflush(in, client);
     eval_cap_gather(in);
     return;
   }
