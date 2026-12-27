@@ -1653,21 +1653,21 @@ bool Locker::rdlock_start(SimpleLock *lock, MDRequestRef& mut, bool as_anon)
     // hmm, wait a second.
     if (in && !in->is_head() && in->is_auth() &&
 	lock->get_state() == LOCK_SNAP_SYNC) {
-      // okay, we actually need to kick the head's lock to get ourselves synced up.
-      //
-      // The head gets unpinned when the last snapflush starts.  It might be
-      // gone before that finishes, and then there is nothing to kick.
-      CInode *head = mdcache->get_inode(in->ino());
-      SimpleLock *hlock = head ? head->get_lock(CEPH_LOCK_IFILE) : nullptr;
-      if (hlock && hlock->get_state() == LOCK_SYNC)
-	hlock = head->get_lock(lock->get_type());
-
-      if (hlock && hlock->get_state() != LOCK_SYNC) {
-	dout(10) << "rdlock_start trying head inode " << *head << dendl;
-	if (!rdlock_start(hlock, mut, true)) // ** as_anon, no rdlock on EXCL **
-	  return false;
-	// oh, check our lock again then
+      // okay, we actually need to kick the head's locks to get ourselves synced up.
+      // Do not take rdlocks on them.  We would hold these while we wait for the
+      // clients, and the order of the locks would depend on who has flushed.
+      SimpleLock *hlock = kick_snapflush(in);
+      if (hlock) {
+	dout(7) << "rdlock_start waiting on head " << *hlock << " on "
+		<< *hlock->get_parent() << dendl;
+	hlock->add_waiter(SimpleLock::WAIT_STABLE,
+			  new C_MDS_RetryRequest(mdcache, mut));
+	nudge_log(hlock);
+	return false;
       }
+      // oh, check our lock again then
+      if (lock->get_state() != LOCK_SNAP_SYNC)
+	continue;
     }
 
     if (!_rdlock_kick(lock, as_anon))
@@ -3255,6 +3255,51 @@ void Locker::adjust_cap_wanted(Capability *cap, int wanted, int issue_seq)
       mds->mdlog->submit_entry(le);
     }
   }
+}
+
+/*
+ * Clients flush for a snapped inode, or tell that they have nothing to flush,
+ * when they lose their write caps on the head.  Ask those that still have to.
+ *
+ * Returns a lock of the head that has to get stable before the last of them has
+ * answered.  Returns NULL if there is nobody to ask (any more).  Then it is
+ * enough to wait for the snapped inode.
+ */
+SimpleLock *Locker::kick_snapflush(CInode *in)
+{
+  ceph_assert(in->last != CEPH_NOSNAP);
+
+  // The head gets unpinned when the last snapflush starts.  It might be gone
+  // before that finishes.
+  CInode *head = mdcache->get_inode(in->ino());
+  if (!head)
+    return nullptr;
+
+  int wr_caps = 0;
+  for (const auto& p : head->client_need_snapflush) {
+    for (const auto& client : p.second) {
+      const Capability *cap = head->get_client_cap(client);
+      int issued = cap ? cap->issued() : 0;
+      // See handle_client_caps(): the client is done when it has no file write
+      // caps left.  If it has none, any message from it will do.
+      if (issued & CEPH_CAP_ANY_FILE_WR)
+	wr_caps |= CEPH_CAP_ANY_FILE_WR;
+      else
+	wr_caps |= issued & CEPH_CAP_ANY_EXCL;
+    }
+  }
+
+  SimpleLock *unstable = nullptr;
+  for (int i = 0; i < num_cinode_locks; i++) {
+    if (!(wr_caps & cinode_lock_info[i].wr_caps))
+      continue;
+    SimpleLock *lock = head->get_lock(cinode_lock_info[i].lock);
+    if (lock->get_state() != LOCK_SYNC)
+      _rdlock_kick(lock, true);   // ** as_anon, we want SYNC, not XSYN **
+    if (!lock->is_stable() && !unstable)
+      unstable = lock;
+  }
+  return unstable;
 }
 
 void Locker::snapflush_nudge(CInode *in)

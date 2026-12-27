@@ -181,6 +181,7 @@ public:
 
   std::set<client_t> get_late_revoking_clients(double timeout) const;
 
+  SimpleLock *kick_snapflush(CInode *in);
   void snapflush_nudge(CInode *in);
   void mark_need_snapflush_inode(CInode *in);
   bool is_revoking_any_caps_from(client_t client);
