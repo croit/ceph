@@ -3589,7 +3589,7 @@ void Locker::handle_client_caps(const cref_t<MClientCaps> &m)
       caps &= cap->issued();
     }
     
-    int revoked = cap->confirm_receipt(m->get_seq(), caps);
+    int revoked = cap->confirm_receipt(m->get_seq(), caps, m->get_issue_seq());
     dout(10) << " follows " << follows
 	     << " retains " << ccap_string(m->get_caps())
 	     << " dirty " << ccap_string(dirty)
@@ -3752,7 +3752,7 @@ void Locker::process_request_cap_release(MDRequestRef& mdr, client_t client, con
     dout(10) << " confirming not issued caps " << ccap_string(caps & ~cap->issued()) << dendl;
     caps &= cap->issued();
   }
-  int revoked = cap->confirm_receipt(seq, caps);
+  int revoked = cap->confirm_receipt(seq, caps, item.issue_seq);
   if (revoked & CEPH_CAP_ANY_DIR_OPS)
     eval_lock_caches(cap);
 

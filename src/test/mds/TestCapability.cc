@@ -68,7 +68,7 @@ TEST_F(CapabilityRevoke, AckUnlinks)
   EXPECT_TRUE(cap->item_revoking_caps.is_on_list());
   EXPECT_TRUE(cap->item_client_revoking_caps.is_on_list());
 
-  cap->confirm_receipt(seq, CAPS_REDUCED);
+  cap->confirm_receipt(seq, CAPS_REDUCED, 0);
   EXPECT_EQ(cap->pending(), cap->issued());
   EXPECT_FALSE(cap->item_revoking_caps.is_on_list());
   EXPECT_FALSE(cap->item_client_revoking_caps.is_on_list());
@@ -87,7 +87,7 @@ TEST_F(CapabilityRevoke, RegrantBeforeAckUnlinks)
   EXPECT_FALSE(cap->item_client_revoking_caps.is_on_list());
 
   // the late ack for the revoke must not change that
-  cap->confirm_receipt(seq, CAPS_REDUCED);
+  cap->confirm_receipt(seq, CAPS_REDUCED, 0);
   EXPECT_EQ(CAPS_FULL, cap->pending());
   EXPECT_EQ(CAPS_FULL, cap->issued());
   EXPECT_FALSE(cap->item_revoking_caps.is_on_list());
@@ -106,7 +106,7 @@ TEST_F(CapabilityRevoke, NorevokeRegrantBeforeAckUnlinks)
   EXPECT_FALSE(cap->item_revoking_caps.is_on_list());
   EXPECT_FALSE(cap->item_client_revoking_caps.is_on_list());
 
-  cap->confirm_receipt(seq, CAPS_REDUCED);
+  cap->confirm_receipt(seq, CAPS_REDUCED, 0);
   EXPECT_EQ(CAPS_FULL, cap->pending());
   EXPECT_EQ(CAPS_FULL, cap->issued());
   EXPECT_FALSE(cap->item_revoking_caps.is_on_list());
@@ -129,8 +129,137 @@ TEST_F(CapabilityRevoke, PartialRegrantStaysRevoking)
   EXPECT_TRUE(cap->item_client_revoking_caps.is_on_list());
 
   // the client acks the original revoke: Fr is gone, nothing left to revoke
-  cap->confirm_receipt(seq, CAPS_REDUCED);
+  cap->confirm_receipt(seq, CAPS_REDUCED, 0);
   EXPECT_EQ(cap->pending(), cap->issued());
+  EXPECT_FALSE(cap->item_revoking_caps.is_on_list());
+  EXPECT_FALSE(cap->item_client_revoking_caps.is_on_list());
+}
+
+/*
+ * An answer can be partial: the client reports that it has seen the revoke,
+ * but still uses some of the caps, and it sends another one later.  Until then
+ * the MDS must not take these caps for given back.
+ */
+static constexpr int CAP_IN_USE = CEPH_CAP_FILE_RD;
+
+TEST_F(CapabilityRevoke, PartialAckBeforeAnotherRevoke)
+{
+  const ceph_seq_t seq = revoke(CAPS_REDUCED);
+  // before the answer arrives, the client gets a reply and another revoke
+  cap->issue_norevoke(CAPS_REDUCED);
+  constexpr int CAPS_LAST = CAPS_REDUCED & ~CEPH_CAP_AUTH_SHARED;
+  const ceph_seq_t last = revoke(CAPS_LAST);
+
+  cap->confirm_receipt(seq, CAPS_REDUCED | CAP_IN_USE, 0);
+  EXPECT_EQ(CAP_IN_USE | CEPH_CAP_AUTH_SHARED, cap->revoking());
+  // the second one, partial as well
+  cap->confirm_receipt(last, CAPS_LAST | CAP_IN_USE, 0);
+  EXPECT_EQ(CAP_IN_USE, cap->revoking());
+  EXPECT_TRUE(cap->item_revoking_caps.is_on_list());
+  // now the client is done
+  cap->confirm_receipt(last, CAPS_LAST, 0);
+  EXPECT_EQ(CAPS_LAST, cap->issued());
+  EXPECT_FALSE(cap->item_revoking_caps.is_on_list());
+  EXPECT_FALSE(cap->item_client_revoking_caps.is_on_list());
+}
+
+// The client sends its messages without a lock, so an older report can arrive
+// after the answer.
+TEST_F(CapabilityRevoke, OlderReportAfterPartialAck)
+{
+  const ceph_seq_t before = cap->get_last_seq();
+  const ceph_seq_t seq = revoke(CAPS_REDUCED);
+  cap->confirm_receipt(seq, CAPS_REDUCED | CAP_IN_USE, 0);
+  EXPECT_EQ(CAP_IN_USE, cap->revoking());
+
+  cap->confirm_receipt(before, CAPS_FULL & cap->issued(), 0);
+  EXPECT_EQ(CAP_IN_USE, cap->revoking());
+  EXPECT_TRUE(cap->item_revoking_caps.is_on_list());
+
+  cap->confirm_receipt(seq, CAPS_REDUCED, 0);
+  EXPECT_EQ(0, cap->revoking());
+  EXPECT_FALSE(cap->item_revoking_caps.is_on_list());
+}
+
+// The same, but the older report is from before the client had the cap.
+TEST_F(CapabilityRevoke, OlderReportWithoutTheCapInUse)
+{
+  const ceph_seq_t before = cap->get_last_seq();
+  cap->issue_norevoke(CAPS_FULL);
+  const ceph_seq_t seq = revoke(CAPS_REDUCED);
+  cap->confirm_receipt(seq, CAPS_REDUCED | CAP_IN_USE, 0);
+  EXPECT_EQ(CAP_IN_USE, cap->revoking());
+
+  cap->confirm_receipt(before, CAPS_REDUCED, 0);
+  EXPECT_EQ(CAP_IN_USE, cap->revoking());
+  EXPECT_TRUE(cap->item_revoking_caps.is_on_list());
+}
+
+// Two reports from before the revokes.  The second one supersedes the first.
+TEST_F(CapabilityRevoke, ReportsBeforeTwoRevokesAndAReply)
+{
+  const ceph_seq_t seq = cap->get_last_seq();
+  revoke(CAPS_REDUCED);
+  revoke(CEPH_CAP_PIN);
+  cap->confirm_receipt(seq, CAPS_FULL, 0);
+  EXPECT_EQ(CAPS_FULL & ~CEPH_CAP_PIN, cap->revoking());
+  cap->issue_norevoke(CAPS_REDUCED);
+  // The userspace client does not answer if it has given up all that is
+  // revoked before it sees that.
+  cap->confirm_receipt(seq, CAPS_REDUCED, 0);
+  EXPECT_EQ(0, cap->revoking());
+  EXPECT_FALSE(cap->item_revoking_caps.is_on_list());
+}
+
+// The client reports the same twice while a further message is on its way.
+TEST_F(CapabilityRevoke, RepeatedPartialAck)
+{
+  const ceph_seq_t seq = revoke(CAPS_REDUCED);
+  cap->issue_norevoke(CAPS_REDUCED);
+  for (int i = 0; i < 2; i++) {
+    cap->confirm_receipt(seq, CAPS_REDUCED | CAP_IN_USE, 0);
+    EXPECT_EQ(CAP_IN_USE, cap->revoking());
+  }
+  // it is done before it gets that message
+  cap->confirm_receipt(seq, CAPS_REDUCED, 0);
+  EXPECT_EQ(0, cap->revoking());
+  EXPECT_FALSE(cap->item_revoking_caps.is_on_list());
+}
+
+// The client drops the cap after a partial answer, and its release crosses a
+// reply that issues the cap again.  The MDS ignores the release, but no other
+// answer to the revoke will come.
+TEST_F(CapabilityRevoke, ReleaseAfterPartialAckCrossesNewIssue)
+{
+  cap->set_last_issue();
+  const ceph_seq_t issue_seq = cap->get_last_issue();
+  const ceph_seq_t seq = revoke(CAPS_REDUCED);
+  cap->issue_norevoke(CAPS_REDUCED);
+  cap->set_last_issue();
+
+  cap->confirm_receipt(seq, CAPS_REDUCED | CAP_IN_USE, issue_seq);
+  EXPECT_EQ(CAP_IN_USE, cap->revoking());
+  cap->clean_revoke_from(issue_seq);
+  EXPECT_EQ(0, cap->revoking());
+  EXPECT_EQ(CAPS_REDUCED, cap->issued());
+  EXPECT_FALSE(cap->item_revoking_caps.is_on_list());
+  EXPECT_FALSE(cap->item_client_revoking_caps.is_on_list());
+}
+
+// The client answers the first revoke in part.  Then the MDS revokes something
+// else, and before the client sees that, it has given up both.  The userspace
+// client does not answer the second revoke, because it has nothing to give up.
+TEST_F(CapabilityRevoke, PartialAckAnswersNextRevokeInAdvance)
+{
+  const ceph_seq_t seq = revoke(CAPS_REDUCED);
+  cap->confirm_receipt(seq, CAPS_REDUCED | CAP_IN_USE, 0);
+  EXPECT_EQ(CAP_IN_USE, cap->revoking());
+  constexpr int CAPS_LAST = CAPS_REDUCED & ~CEPH_CAP_AUTH_SHARED;
+  revoke(CAPS_LAST);
+  EXPECT_EQ(CAP_IN_USE | CEPH_CAP_AUTH_SHARED, cap->revoking());
+
+  cap->confirm_receipt(seq, CAPS_LAST, 0);
+  EXPECT_EQ(0, cap->revoking());
   EXPECT_FALSE(cap->item_revoking_caps.is_on_list());
   EXPECT_FALSE(cap->item_client_revoking_caps.is_on_list());
 }

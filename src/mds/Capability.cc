@@ -181,7 +181,8 @@ client_t Capability::get_client() const
   return session ? session->get_client() : client_t(-1);
 }
 
-int Capability::confirm_receipt(ceph_seq_t seq, unsigned caps) {
+int Capability::confirm_receipt(ceph_seq_t seq, unsigned caps,
+				ceph_seq_t issue_seq) {
   int was_revoking = revoking();
   if (seq == last_sent) {
     _revokes.clear();
@@ -195,22 +196,19 @@ int Capability::confirm_receipt(ceph_seq_t seq, unsigned caps) {
       CInode *in = get_inode();
       dout(10) << "revocation is not totally finished yet on " << *in
                << ", the session " << *session << dendl;
-      _revokes.emplace_back(_pending, last_sent, last_issue);
+      _revokes.emplace_back(_issued, last_sent, last_issue);
       if (!is_notable())
         mark_notable();
     }
   } else {
     // can i forget any revocations?
-    while (!_revokes.empty() && _revokes.front().seq < seq)
+    while (!_revokes.empty() && _revokes.front().seq <= seq)
       _revokes.pop_front();
-    if (!_revokes.empty()) {
-      if (_revokes.front().seq == seq)
-        _revokes.begin()->before = caps;
-      calc_issued();
-    } else {
-      // seq < last_sent
-      _issued = caps | _pending;
-    }
+    // The client may still use caps that we have revoked, and more messages
+    // are on their way to it.  Remember what it has until it reports again.
+    if (caps & ~_pending)
+      _revokes.emplace_front(caps, seq, issue_seq);
+    calc_issued();
   }
 
   maybe_finish_revoking(was_revoking);

@@ -184,7 +184,10 @@ public:
     inc_last_seq();
     return last_sent;
   }
-  int confirm_receipt(ceph_seq_t seq, unsigned caps);
+  // The client reports that it holds caps (and nothing else that was issued)
+  // after it has seen our message seq.  issue_seq: what it says was the last
+  // issue.
+  int confirm_receipt(ceph_seq_t seq, unsigned caps, ceph_seq_t issue_seq);
   // we may get a release racing with revocations, which means our revokes will be ignored
   // by the client.  clean them out of our _revokes history so we don't wait on them.
   void clean_revoke_from(ceph_seq_t li) {
@@ -317,7 +320,7 @@ public:
 
   int revoke() {
     if (revoking())
-      return confirm_receipt(last_sent, pending());
+      return confirm_receipt(last_sent, pending(), last_issue);
     return 0;
   }
 
