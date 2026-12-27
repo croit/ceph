@@ -1564,6 +1564,87 @@ TEST(BlueFS, test_69481_truncate_asserts) {
   fs.umount();
 }
 
+/*
+ * If the free space of a shared device is fragmented, BlueFS falls back to the
+ * smaller allocation unit of that device.  Then the extents of a file can be
+ * shorter than BlueFS's own allocation unit, and truncate() must cope.
+ */
+TEST(BlueFS, test_71235_truncate_short_extents) {
+  constexpr uint64_t K = 1024;
+  constexpr uint64_t size = 128 * 1024 * K;
+  constexpr uint64_t bluefs_unit = 64 * K;
+  constexpr uint64_t main_unit = 4 * K;
+  constexpr uint64_t piece = 20 * K;
+
+  ConfSaver conf(g_ceph_context->_conf);
+  conf.SetVal("bluefs_shared_alloc_size", stringify(bluefs_unit).c_str());
+
+  TempBdev bdev{size};
+  bluefs_shared_alloc_context_t shared_alloc;
+  shared_alloc.set(
+    Allocator::create(g_ceph_context, g_ceph_context->_conf->bluefs_allocator,
+                      size, main_unit, 0, 0, "test shared allocator"),
+    main_unit);
+  shared_alloc.a->init_add_free(bluefs_unit, size - bluefs_unit);
+
+  BlueFS fs(g_ceph_context);
+  ASSERT_EQ(0, fs.add_block_device(BlueFS::BDEV_DB, bdev.path, false, 0,
+                                   &shared_alloc));
+  uuid_d fsid;
+  ASSERT_EQ(0, fs.mkfs(fsid, { BlueFS::BDEV_DB, false, false }));
+  ASSERT_EQ(0, fs.mount());
+  ASSERT_EQ(0, fs.maybe_verify_layout({ BlueFS::BDEV_DB, false, false }));
+  ASSERT_EQ(0, fs.mkdir("dir"));
+
+  // leave only pieces that are smaller than what BlueFS asks for
+  PExtentVector taken;
+  while (shared_alloc.a->allocate(bluefs_unit, bluefs_unit, 0, &taken) > 0);
+  interval_set<uint64_t> pieces;
+  for (auto& e : taken) {
+    for (uint64_t o = e.offset; o < e.end(); o += bluefs_unit) {
+      pieces.insert(o, piece);
+    }
+  }
+  shared_alloc.a->release(pieces);
+
+  const uint64_t file_size = 5 * piece;
+  auto content = gen_buffer(file_size);
+  const struct {
+    uint64_t truncate_to;
+    uint64_t allocated;
+  } cases[] = {
+    { 5000, piece },              // in the first extent
+    { piece + 1, 2 * piece },     // in the second one
+    { 3 * piece, 3 * piece },     // where an extent ends
+    { file_size - 1, file_size }, // in the last one
+    { 0, 0 },
+  };
+  for (auto& c : cases) {
+    BlueFS::FileWriter *h;
+    ASSERT_EQ(0, fs.open_for_write("dir", stringify(c.truncate_to), &h, false));
+    h->append(content.get(), file_size);
+    ASSERT_EQ(0, fs.fsync(h));
+    ASSERT_EQ(file_size / piece, h->file->fnode.extents.size());
+    ASSERT_EQ(0, fs.truncate(h, c.truncate_to));
+    ASSERT_EQ(0, fs.fsync(h));
+    EXPECT_EQ(c.truncate_to, h->file->fnode.size);
+    EXPECT_EQ(c.allocated, h->file->fnode.get_allocated());
+    fs.close_writer(h);
+  }
+
+  fs.umount();
+  ASSERT_EQ(0, fs.mount());
+  for (auto& c : cases) {
+    BlueFS::FileReader *h;
+    ASSERT_EQ(0, fs.open_for_read("dir", stringify(c.truncate_to), &h));
+    bufferlist bl;
+    EXPECT_EQ(int64_t(c.truncate_to), fs.read(h, 0, file_size, &bl, NULL));
+    EXPECT_EQ(0, memcmp(content.get(), bl.c_str(), c.truncate_to));
+    delete h;
+  }
+  fs.umount();
+}
+
 TEST(BlueFS, test_log_runway_advance_seq) {
   uint64_t max_log_runway = 65536;
   ConfSaver conf(g_ceph_context->_conf);
