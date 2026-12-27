@@ -4305,8 +4305,11 @@ bool Locker::_do_cap_update(CInode *in, Capability *cap,
   if (xattr) {
     dout(7) << " xattrs v" << pi.inode->xattr_version << " -> " << m->head.xattr_version << dendl;
     decode_new_xattrs(pi.inode.get(), pi.xattrs.get(), m);
-    wrlock_force(&in->xattrlock, mut);
   }
+  // Also if the xattrs are not new: a snapflush may have brought them already,
+  // and is still being journaled.
+  if (dirty & CEPH_CAP_XATTR_EXCL)
+    wrlock_force(&in->xattrlock, mut);
   
   mut->auth_pin(in);
   mdcache->predirty_journal_parents(mut, &le->metablob, in, 0, PREDIRTY_PRIMARY, 0, follows);
