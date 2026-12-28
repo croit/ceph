@@ -1713,6 +1713,50 @@ bool Locker::nudge_log(SimpleLock *lock)
   }
 }
 
+/*
+ * An update of an inode keeps its locks and an auth pin until it is journaled.
+ * Does somebody wait for that?  Whoever does has nudged the log before the
+ * update was there.
+ */
+bool Locker::is_update_waited_for(CInode *in)
+{
+  for (int i = 0; i < num_cinode_locks; i++) {
+    SimpleLock *lock = in->get_lock(cinode_lock_info[i].lock);
+    if (lock->is_unstable_and_locked() && lock->has_any_waiter())
+      return true;
+  }
+  if (in->is_freezing())
+    return true;
+  if (!in->is_head())
+    return false;
+  // a client can also wait for caps
+  bool locked = in->filelock.get_state() == LOCK_LOCK && in->filelock.is_wrlocked();
+  for (const auto& p : in->get_client_caps()) {
+    int missing = p.second.wanted() & ~p.second.pending();
+    if (_need_flush_mdlog(in, missing) ||
+	(locked && (missing & (CEPH_CAP_FILE_SHARED|CEPH_CAP_FILE_RD|CEPH_CAP_FILE_WR))))
+      return true;
+  }
+  return false;
+}
+
+/*
+ * To be called when the update has been submitted.  It should not have to wait
+ * until the next tick then.
+ */
+void Locker::nudge_log(CInode *in, const MutationRef& mut)
+{
+  // locks of the parent directory, too
+  for (const auto& p : mut->locks) {
+    if (nudge_log(p.lock))
+      return;
+  }
+  if (is_update_waited_for(in)) {
+    dout(10) << __func__ << " YES " << *in << dendl;
+    mds->mdlog->flush();
+  }
+}
+
 void Locker::rdlock_finish(const MutationImpl::lock_iterator& it, MutationImpl *mut, bool *pneed_issue)
 {
   ceph_assert(it->is_rdlock());
@@ -2317,7 +2361,10 @@ void Locker::queue_client_range_trim(CInode *in, client_t client)
   dout(10) << __func__ << " client." << client << " on " << *in
 	   << ", " << num_pending_range_trims << " queued" << dendl;
 
-  if (num_pending_range_trims >= range_trim_batch) {
+  if (is_update_waited_for(in)) {
+    flush_client_range_trims();
+    mds->mdlog->flush();
+  } else if (num_pending_range_trims >= range_trim_batch) {
     flush_client_range_trims();
   } else if (!range_trim_timer) {
     range_trim_timer = mds->timer.add_event_after(
@@ -3172,6 +3219,8 @@ bool Locker::check_inode_max_size(CInode *in, bool force_wrlock,
   // make max_size _increase_ timely
   if (max_increased)
     mds->mdlog->flush();
+  else
+    nudge_log(in, mut);
 
   return true;
 }
@@ -3277,6 +3326,7 @@ void Locker::adjust_cap_wanted(Capability *cap, int wanted, int issue_seq)
 /*
  * Clients flush for a snapped inode, or tell that they have nothing to flush,
  * when they lose their write caps on the head.  Ask those that still have to.
+ * @in is the snapped inode or the head.
  *
  * Returns a lock of the head that has to get stable before the last of them has
  * answered.  Returns NULL if there is nobody to ask (any more).  Then it is
@@ -3284,8 +3334,6 @@ void Locker::adjust_cap_wanted(Capability *cap, int wanted, int issue_seq)
  */
 SimpleLock *Locker::kick_snapflush(CInode *in)
 {
-  ceph_assert(in->last != CEPH_NOSNAP);
-
   // The head gets unpinned when the last snapflush starts.  It might be gone
   // before that finishes.
   CInode *head = mdcache->get_inode(in->ino());
@@ -3317,6 +3365,23 @@ SimpleLock *Locker::kick_snapflush(CInode *in)
       unstable = lock;
   }
   return unstable;
+}
+
+/*
+ * @dir, or the tree below it, has to freeze.  Files that a client has to flush
+ * for a snapshot are auth pinned.  caps_tick() asks the clients only after some
+ * time, and nobody can change anything there until then.
+ */
+void Locker::kick_snapflushes(CDir *dir, bool subtree)
+{
+  std::vector<CInode*> inodes;
+  for (auto p = need_snapflush_inodes.begin(); !p.end(); ++p) {
+    CDir *parent = (*p)->get_parent_dir();
+    if (parent == dir || (subtree && parent && dir->contains(parent)))
+      inodes.push_back(*p);
+  }
+  for (auto in : inodes)
+    kick_snapflush(in);
 }
 
 /*
@@ -4231,6 +4296,7 @@ void Locker::_do_snap_update(CInode *in, snapid_t snap, int dirty, snapid_t foll
 
   mds->mdlog->submit_entry(le, new C_Locker_FileUpdate_finish(this, in, mut, flags,
 							      ack, client));
+  nudge_log(in, mut);
 }
 
 void Locker::_update_cap_fields(CInode *in, int dirty, const cref_t<MClientCaps> &m, CInode::mempool_inode *pi)
@@ -4528,6 +4594,8 @@ bool Locker::_do_cap_update(CInode *in, Capability *cap,
       ((change_max && new_max) || // max INCREASE
        _need_flush_mdlog(in, dirty)))
     *need_flush = true;
+  if (!need_flush || !*need_flush)
+    nudge_log(in, mut);
 
   return true;
 }
@@ -5116,12 +5184,15 @@ void Locker::handle_reqrdlock(SimpleLock *lock, const cref_t<MLock> &m)
     dout(7) << "handle_reqrdlock got rdlock request on " << *lock
 	    << " on " << *parent << dendl;
     ceph_assert(parent->is_auth()); // replica auth pinned if they're doing this!
-    if (lock->is_stable()) {
+    if (lock->is_stable())
       simple_sync(lock);
-    } else {
+    if (!lock->is_stable()) {
+      // Wait like a rdlock of our own.  The one on the replica cannot nudge
+      // our log.
       dout(7) << "handle_reqrdlock delaying request until lock is stable" << dendl;
       lock->add_waiter(SimpleLock::WAIT_STABLE | MDSCacheObject::WAIT_UNFREEZE,
                        new C_MDS_RetryMessage(mds, m));
+      nudge_log(lock);
     }
   } else {
     dout(7) << "handle_reqrdlock dropping rdlock request on " << *lock
@@ -5526,6 +5597,11 @@ void Locker::simple_lock(SimpleLock *lock, bool *need_issue)
     lock->set_state(LOCK_LOCK);
     lock->finish_waiters(ScatterLock::WAIT_XLOCK|ScatterLock::WAIT_WR|ScatterLock::WAIT_STABLE);
   }
+
+  // Requests that were early-replied keep some locks until they are journaled.
+  // If a replica waits for this lock, it cannot nudge our log.
+  if (lock->get_parent()->is_replicated() && lock->is_unstable_and_locked())
+    mds->mdlog->flush();
 }
 
 

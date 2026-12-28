@@ -1126,6 +1126,7 @@ void Migrator::dispatch_export_dir(MDRequestRef& mdr, int count)
     // start the freeze, but hold it up with an auth_pin.
     dir->freeze_tree();
     ceph_assert(dir->is_freezing_tree());
+    mds->locker->kick_snapflushes(dir, true);
     dir->add_waiter(CDir::WAIT_FROZEN, new C_MDC_ExportFreeze(this, dir, it->second.tid));
     return;
   }
@@ -1220,6 +1221,8 @@ void Migrator::handle_export_discover_ack(const cref_t<MExportDirDiscoverAck> &m
       // freeze the subtree
       it->second.state = EXPORT_FREEZING;
       dir->auth_unpin(this);
+      // updates keep their auth pins until they are journaled
+      mds->mdlog->flush();
       ceph_assert(g_conf()->mds_kill_export_at != 3);
 
     } else {

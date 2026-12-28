@@ -2082,9 +2082,13 @@ void Server::journal_and_reply(MDRequestRef& mdr, CInode *in, CDentry *dn, LogEv
 
     mdr->set_queued_next_replay_op();
     mds->queue_one_replay();
-  } else if (mdr->did_early_reply)
+  } else if (mdr->did_early_reply) {
     mds->locker->handle_locks_for_early_reply(mdr.get());
-  else
+    // The other ranks keep their auth pins until we are done, and whoever waits
+    // for these cannot nudge our log.
+    if (mdr->is_any_remote_auth_pin())
+      mdlog->flush();
+  } else
     mdlog->flush();
 }
 
@@ -3277,6 +3281,8 @@ void Server::handle_peer_auth_pin(MDRequestRef& mdr)
       dout(10) << " freezing auth pin on " << *auth_pin_freeze << dendl;
       if (!mdr->freeze_auth_pin(auth_pin_freeze)) {
 	auth_pin_freeze->add_waiter(CInode::WAIT_FROZEN, new C_MDS_RetryRequest(mdcache, mdr));
+	// a file is auth pinned while a client has to flush for a snapshot
+	mds->locker->kick_snapflush(auth_pin_freeze);
 	mds->mdlog->flush();
 	goto blocked;
       }
@@ -10129,6 +10135,9 @@ void Server::handle_peer_rename_prep(MDRequestRef& mdr)
 
       if (!frozen_inode) {
 	srcdnl->get_inode()->add_waiter(CInode::WAIT_FROZEN, new C_MDS_RetryRequest(mdcache, mdr));
+	// as in handle_peer_auth_pin()
+	mds->locker->kick_snapflush(srcdnl->get_inode());
+	mdlog->flush();
 	return;
       }
 

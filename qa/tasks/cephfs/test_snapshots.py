@@ -888,10 +888,10 @@ class TestSnapFlush(CephFSTestCase):
         else:
             mount.resume_netns()
 
-    def _caps(self, mount, path):
+    def _caps(self, mount, path, rank=0):
         ino = mount.path_to_ino(path)
         client_id = int(mount.get_global_id())
-        inode = self.fs.rank_asok(['dump', 'inode', str(ino)])
+        inode = self.fs.rank_asok(['dump', 'inode', str(ino)], rank=rank)
         for cap in inode['client_caps']:
             if cap['client_id'] == client_id:
                 return cap['issued']
@@ -906,7 +906,7 @@ class TestSnapFlush(CephFSTestCase):
         return self.fs.rank_asok(['perf', 'dump',
                                   'mds_cache'])['mds_cache']['num_strays']
 
-    def _open_rdwr(self, mount, path, snap=None):
+    def _open_rdwr(self, mount, path, snap=None, rank=0):
         """
         Hold a file open for writing, until the process is killed.  When snap is
         there, change the file and flush that.  This does not look up the file,
@@ -925,7 +925,7 @@ class TestSnapFlush(CephFSTestCase):
                 time.sleep(1)
             """))
         mount.background_procs.append(p)
-        self.wait_until_true(lambda: 'w' in self._caps(mount, path),
+        self.wait_until_true(lambda: 'w' in self._caps(mount, path, rank),
                              timeout=30)
         return p
 
@@ -1342,6 +1342,91 @@ class TestSnapFlush(CephFSTestCase):
                          'count=1', 'conv=notrunc,fsync'])
         for d, f in paths:
             self.assertEqual(b.read_file(f'{d}/.snap/s/{f}').strip(), 'old')
+
+    def test_multimds_reader_does_not_wait_for_next_tick(self):
+        """
+        That a rank writes its journal at once if a reader on another rank waits
+        for a change that is in there, and does not leave it to the next tick
+        """
+        self.fs.set_max_mds(2)
+        status = self.fs.wait_for_daemons()
+
+        a, b = self.mount_a, self.mount_b
+        a.run_shell(['mkdir', '-p', 'p0/d', 'p1/d'])
+        a.setfattr('p0', 'ceph.dir.pin', '0')
+        a.setfattr('p1', 'ceph.dir.pin', '1')
+        self._wait_subtrees([('/p1', 1)], status=status, rank=1)
+        for i in range(4):
+            a.write_file(f'p1/d/f{i}', 'x')
+            a.run_shell(['ln', f'p1/d/f{i}', f'p0/d/g{i}'])
+
+        self.config_set('mds', 'mds_tick_interval', 60)
+        time.sleep(6)   # it counts from the next tick on
+
+        waited = []
+        for i in range(4):
+            # a asks rank 0, and b changes the file at rank 1
+            a.run_shell(['stat', f'p0/d/g{i}'])
+            b.run_shell(['chmod', '600', f'p1/d/f{i}'])
+            start = time.time()
+            p = a.run_shell(['stat', '-c', '%a', f'p0/d/g{i}'])
+            waited.append(time.time() - start)
+            self.assertEqual(p.stdout.getvalue().strip(), '600')
+        log.info(f"waited: {waited}")
+        self.assertLess(max(waited), 5)
+
+    def _hold_snapflush(self, path, i, rank=0):
+        """
+        mount_a has a file open and nothing to flush for a new snapshot, but the
+        MDS does not know that and has to ask.  That pins the inode.
+        """
+        d = os.path.dirname(path)
+        self.mount_a.write_file(path, 'x')
+        self.mount_a.run_shell(['sync'])
+        held = self._open_rdwr(self.mount_a, path, rank=rank)
+        self.mount_b.run_shell(['mkdir', f'{d}/.snap/s{i}'])
+        self.mount_b.run_shell(['ln', path, f'{d}/link{i}'])
+        return held
+
+    def test_split_of_directory_does_not_wait_for_snapflush(self):
+        """
+        That a directory can be split right after a snapshot.  Until it is
+        frozen for that, nobody can create anything there.
+        """
+        self.mount_a.run_shell(['mkdir', 'd'])
+        waited = []
+        for i in range(3):
+            held = self._hold_snapflush(f'd/f{i}', i)
+            frag = self.fs.rank_asok(['dirfrag', 'ls', '/d'])[0]
+            self.fs.rank_asok(['dirfrag', 'split', '/d', frag['str'], '1'])
+            start = time.time()
+            self.mount_b.run_shell(['touch'] + [f'd/new{i}.{j}'
+                                                for j in range(8)])
+            waited.append(time.time() - start)
+            self.mount_a.kill_background(held)
+        log.info(f"waited: {waited}")
+        self.assertLess(max(waited), 5)
+
+    def test_multimds_rename_does_not_wait_for_snapflush(self):
+        """
+        That a file can move to another rank right after a snapshot
+        """
+        self.fs.set_max_mds(2)
+        status = self.fs.wait_for_daemons()
+
+        self.mount_a.run_shell(['mkdir', '-p', 'p0/d', 'p1/d'])
+        self.mount_a.setfattr('p0', 'ceph.dir.pin', '0')
+        self.mount_a.setfattr('p1', 'ceph.dir.pin', '1')
+        self._wait_subtrees([('/p1', 1)], status=status, rank=1)
+        waited = []
+        for i in range(3):
+            held = self._hold_snapflush(f'p1/d/f{i}', i, rank=1)
+            start = time.time()
+            self.mount_b.run_shell(['mv', f'p1/d/f{i}', f'p0/d/f{i}'])
+            waited.append(time.time() - start)
+            self.mount_a.kill_background(held)
+        log.info(f"waited: {waited}")
+        self.assertLess(max(waited), 5)
 
     def test_multimds_unlink_while_snapshot_is_created(self):
         """

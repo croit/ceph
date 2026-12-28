@@ -82,6 +82,8 @@ public:
   void flush_client_range_trims();
 
   bool nudge_log(SimpleLock *lock);
+  void nudge_log(CInode *in, const MutationRef& mut);
+  bool is_update_waited_for(CInode *in);
 
   bool acquire_locks(MDRequestRef& mdr,
 		     MutationImpl::LockOpVec& lov,
@@ -190,6 +192,7 @@ public:
   std::set<client_t> get_late_revoking_clients(double timeout) const;
 
   SimpleLock *kick_snapflush(CInode *in);
+  void kick_snapflushes(CDir *dir, bool subtree);
   bool is_snapflushed(CInode *in) const;
   bool gather_snapflush(CInode *in, MDSGatherBuilder *gather);
   void snapflush_nudge(CInode *in);

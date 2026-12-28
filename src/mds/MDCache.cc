@@ -11829,6 +11829,7 @@ void MDCache::fragment_freeze_dirs(const std::vector<CDir*>& dirs)
     dir->state_set(CDir::STATE_FRAGMENTING);
     dir->freeze_dir();
     ceph_assert(dir->is_freezing_dir());
+    mds->locker->kick_snapflushes(dir, false);
 
     if (dir->is_subtree_root())
       any_subtree = true;
