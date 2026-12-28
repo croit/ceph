@@ -131,6 +131,10 @@ public:
   elist<CInode*> inodes_with_caps;             // for efficient realm splits
   std::map<client_t, xlist<Capability*>* > client_caps;   // to identify clients who need snap notifications
 
+  // They can still take the global snaprealm for our parent, and not know all of
+  // our past_parent_snaps, see CInode::pop_projected_snaprealm().
+  bool clients_need_past_snaps = false;
+
 protected:
   void check_cache() const;
 

@@ -713,11 +713,21 @@ void CInode::pop_projected_snaprealm(sr_t *next_snaprealm, bool early)
       open_snaprealm();
 
     auto old_flags = snaprealm->srnode.flags;
+    const snapid_t old_since = snaprealm->srnode.current_parent_since;
     snaprealm->srnode = *next_snaprealm;
     delete next_snaprealm;
 
     if ((snaprealm->srnode.flags ^ old_flags) & sr_t::PARENT_GLOBAL) {
       snaprealm->adjust_parent();
+
+      // The last hard link is gone.  Clients can go on with the global parent,
+      // because it has all snapshots.  But they must not get another one before
+      // they know those that we had only from the global one, see
+      // MDCache::notify_former_link().
+      const auto& past = snaprealm->srnode.past_parent_snaps;
+      snaprealm->clients_need_past_snaps =
+	!snaprealm->srnode.is_parent_global() &&
+	past.lower_bound(old_since) != past.end();
     }
 
     if (snaprealm->parent)

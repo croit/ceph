@@ -1912,6 +1912,39 @@ class TestSnapFlush(CephFSTestCase):
         self.assertEqual(self.mount_b.read_file('p0/d0/g').strip(), 'x')
         self.assertEqual(self.mount_b.read_file('p0/d0/.snap/s/g').strip(), 'x')
 
+    def test_first_snapshot_after_hard_link_is_removed(self):
+        """
+        That a file stays as it was in the snapshots of a directory where it had
+        a hard link, when its own directory gets its first snapshot and a client
+        writes to the file that it has still open.  And that this snapshot is
+        right, too, if the client knows already that the file has no link
+        """
+        self.mount_a.run_shell(['mkdir', 'links', 'a', 'b'])
+        self.mount_a.run_python(dedent(f"""
+            import os
+            os.chdir("{self.mount_a.hostfs_mntpt}")
+            for d in ("a", "b"):
+                fd = os.open(d + "/f", os.O_CREAT | os.O_RDWR)
+                os.link(d + "/f", "links/" + d)
+                os.pwrite(fd, b"old", 0)
+                os.fsync(fd)
+                os.mkdir("links/.snap/" + d)
+                os.unlink("links/" + d)
+                if d == "b":
+                    # when the link is gone in the journal of the MDS, too, its
+                    # next reply has the new snaprealm of the file
+                    os.fsync(os.open("links", os.O_RDONLY))
+                    os.setxattr(fd, "user.k", b"v")
+                    os.pwrite(fd, b"mid", 0)      # not written out yet
+                os.mkdir(d + "/.snap/s")
+                os.pwrite(fd, b"new", 0)
+                os.fsync(fd)
+            """))
+        for path, data in (('links/.snap/a/a', 'old'), ('a/.snap/s/f', 'old'),
+                           ('links/.snap/b/b', 'old'), ('b/.snap/s/f', 'mid'),
+                           ('a/f', 'new'), ('b/f', 'new')):
+            self.assertEqual(self.mount_b.read_file(path), data, path)
+
     def test_write_after_hard_link_is_removed(self):
         """
         That clients can write to a file which had a second hard link when a

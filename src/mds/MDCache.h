@@ -901,6 +901,7 @@ class MDCache {
   SnapRealm *get_global_snaprealm() const { return global_snaprealm; }
   void create_global_snaprealm();
   void do_realm_invalidate_and_update_notify(CInode *in, int snapop, bool notify_clients=true);
+  void notify_former_link(CInode *in);
   void send_snap_update(CInode *in, version_t stid, int snap_op);
   void handle_snap_update(const cref_t<MMDSSnapUpdate> &m);
   void notify_global_snaprealm_update(int snap_op);

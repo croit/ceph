@@ -7973,6 +7973,9 @@ void Server::_commit_peer_link(MDRequestRef& mdr, int r, CInode *targeti)
   ceph_assert(g_conf()->mds_kill_link_at != 7);
 
   if (r == 0) {
+    // not in _logged_peer_link(), it could have been rolled back
+    mdcache->notify_former_link(targeti);
+
     // drop our pins, etc.
     mdr->cleanup();
 
@@ -8446,6 +8449,9 @@ void Server::_unlink_local_finish(MDRequestRef& mdr,
     strayin->early_pop_projected_snaprealm();
   }
 
+  CDentry::linkage_t *dnl = dn->get_linkage();
+  CInode *linked_in = dnl->is_remote() ? dnl->get_inode() : nullptr;
+
   // unlink main dentry
   dn->get_dir()->unlink_inode(dn);
   dn->pop_projected_linkage();
@@ -8470,6 +8476,8 @@ void Server::_unlink_local_finish(MDRequestRef& mdr,
     if (strayin->snaprealm && !hadrealm)
       mdcache->do_realm_invalidate_and_update_notify(strayin, CEPH_SNAP_OP_SPLIT, false);
   }
+  if (linked_in)
+    mdcache->notify_former_link(linked_in);
 
   // bump pop
   mds->balancer->hit_dir(dn->get_dir(), META_POP_IWR);
@@ -10131,6 +10139,9 @@ void Server::_rename_apply(MDRequestRef& mdr, CDentry *srcdn, CDentry *destdn, C
     mdcache->do_realm_invalidate_and_update_notify(in, CEPH_SNAP_OP_SPLIT, true);
   else if (!mdr->is_peer())
     _rename_notify_moved_realm(in, srcdn, destdn);
+  // a link was replaced, or the file comes from the stray directory
+  if (oldin && !mdr->is_peer())
+    mdcache->notify_former_link(oldin);
 
   // removing a new dn?
   if (srcdn->is_auth())

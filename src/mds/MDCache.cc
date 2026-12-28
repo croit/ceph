@@ -10155,6 +10155,7 @@ void MDCache::do_realm_invalidate_and_update_notify(CInode *in, int snapop, bool
 
   vector<inodeno_t> split_inos;
   vector<inodeno_t> split_realms;
+  vector<CInode*> former_links;
 
   if (notify_clients) {
     if (snapop == CEPH_SNAP_OP_SPLIT) {
@@ -10162,8 +10163,17 @@ void MDCache::do_realm_invalidate_and_update_notify(CInode *in, int snapop, bool
       for (auto p = in->snaprealm->inodes_with_caps.begin(); !p.end(); ++p)
 	split_inos.push_back((*p)->ino());
 
-      for (auto& r : in->snaprealm->open_children)
-	split_realms.push_back(r->inode->ino());
+      for (auto& r : in->snaprealm->open_children) {
+	// Clients write a file with caps from its auth, and only the auth knows
+	// if they know enough about its snaprealm to move it.  They do, unless
+	// we have not come to notify_former_link() yet.
+	if (!r->inode->is_dir() && !r->inode->is_auth())
+	  continue;
+	if (r->clients_need_past_snaps)
+	  former_links.push_back(r->inode);
+	else
+	  split_realms.push_back(r->inode->ino());
+      }
     }
   }
 
@@ -10203,6 +10213,32 @@ void MDCache::do_realm_invalidate_and_update_notify(CInode *in, int snapop, bool
 
   if (notify_clients)
     send_snaps(updates);
+
+  // They get everything about these now, also the new parent
+  for (auto child : former_links)
+    notify_former_link(child);
+}
+
+/*
+ * A file that has lost its last hard link is back in the snaprealm of its
+ * directory.  Clients do not notice, and use all snapshots of the global
+ * snaprealm for it.  But when a new snaprealm is opened between the two, we tell
+ * them to move the file there, and then they need our past_parent_snaps.
+ *
+ * Only do that if there is a snapshot that they would miss.  Many files get a
+ * hard link just for a moment.
+ */
+void MDCache::notify_former_link(CInode *in)
+{
+  if (!in->is_auth() || !in->snaprealm ||
+      !in->snaprealm->clients_need_past_snaps)
+    return;
+  // no new snaprealm there
+  if (in->get_parent_dn()->get_dir()->get_inode()->is_stray())
+    return;
+
+  in->snaprealm->clients_need_past_snaps = false;
+  do_realm_invalidate_and_update_notify(in, CEPH_SNAP_OP_UPDATE);
 }
 
 void MDCache::send_snap_update(CInode *in, version_t stid, int snap_op)
