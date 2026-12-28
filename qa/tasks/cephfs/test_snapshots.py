@@ -573,6 +573,61 @@ class TestSnapshots(CephFSTestCase):
         """
         self._test_cap_flush_before_snap_update(snap_rank=2, nsnaps=8)
 
+    def test_multimds_look_into_new_snapshot(self):
+        """
+        That a client can look into a snapshot as soon as it exists, also at a
+        directory whose rank has not been told about the snapshot yet
+        """
+        # see _test_cap_flush_before_snap_update()
+        for mds_id in self.mds_cluster.mds_ids:
+            self.fs.mds_asok(['config', 'set', 'ms_inject_delay_type', 'mds'],
+                             mds_id=mds_id)
+            self.fs.mds_asok(['config', 'set', 'ms_inject_delay_max', '3'],
+                             mds_id=mds_id)
+
+        self.fs.set_allow_new_snaps(True)
+        self.fs.set_max_mds(2)
+        status = self.fs.wait_for_daemons()
+
+        self.mount_a.run_shell(["mkdir", "-p", "d0/d1"])
+        self.mount_a.write_file("d0/d1/file", "x")
+        self.mount_a.run_shell(["sync"])
+        self.mount_a.setfattr("d0/d1", "ceph.dir.pin", "1")
+        self._wait_subtrees([("/d0/d1", 1)], rank=1, status=status, path="/d0/d1")
+        # the first snapshot makes a snaprealm of d0
+        self.mount_a.run_shell(["mkdir", "d0/.snap/s0"])
+
+        rank1 = self.fs.get_rank(rank=1, status=status)
+        self.fs.mds_asok(['config', 'set', 'ms_inject_delay_probability', '1'],
+                         mds_id=rank1['name'])
+        try:
+            out = self.mount_a.run_shell(["python3", "-c", dedent(f"""
+                import os, time
+                d0 = os.path.join("{self.mount_a.mountpoint}", "d0")
+                ino = os.stat(d0).st_ino
+                missing = []
+                for i in range(1, 6):
+                    os.mkdir(d0 + "/.snap/s%d" % i)
+                    for path in (d0 + "/.snap/s%d/d1/file" % i,
+                                 d0 + "/d1/.snap/_s%d_%d/file" % (i, ino)):
+                        try:
+                            os.stat(path)
+                        except FileNotFoundError:
+                            missing.append(path)
+                    time.sleep(3)
+                # and one that does not exist
+                assert not os.path.exists(d0 + "/d1/.snap/_s6_%d" % ino)
+                print(missing)
+                """)], timeout=300).stdout.getvalue()
+        finally:
+            self.fs.mds_asok(['config', 'set', 'ms_inject_delay_probability', '0'],
+                             mds_id=rank1['name'])
+        self.assertEqual(out.strip(), "[]")
+
+        for i in range(6):
+            self.mount_a.run_shell(["rmdir", f"d0/.snap/s{i}"])
+        self.mount_a.run_shell(["rm", "-rf", "d0"])
+
     def test_multimds_past_parents(self):
         """
         check if past parents are properly recorded during across authority rename

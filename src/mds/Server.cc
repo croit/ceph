@@ -11682,6 +11682,18 @@ void Server::handle_client_readdir_snapdiff(MDRequestRef& mdr)
     return;
   }
 
+  // Another rank may have just taken the other snapshot, see
+  // MDCache::path_traverse().
+  if (version_t tid = mds->snapclient->get_pending_tid(mdr->snapid_diff_other,
+						       mdr->snapid_diff_other); tid) {
+    dout(7) << __func__ << " waiting for the commit of snap table tid " << tid << dendl;
+    mdr->mark_event("waiting for a snapshot to be committed");
+    mds->locker->drop_locks(mdr.get());
+    mdr->drop_local_auth_pins();
+    mds->snapclient->wait_for_commit(tid, new C_MDS_RetryRequest(mdcache, mdr));
+    return;
+  }
+
   dout(10) << __func__
     << " snap " << mdr->snapid
     << " vs. snap " << mdr->snapid_diff_other

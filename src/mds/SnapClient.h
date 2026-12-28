@@ -107,6 +107,11 @@ public:
    */
   version_t get_pending_tid(snapid_t first, snapid_t last = CEPH_NOSNAP) const;
   /*
+   * Likewise for the create of the snap that a client sees as @name in the
+   * directory @atino (see SnapRealm::resolve_snapname()).
+   */
+  version_t get_pending_create(std::string_view name, inodeno_t atino) const;
+  /*
    * complete @c once this rank is notified that @tid committed, or once
    * @tid turns out to be rolled back
    */

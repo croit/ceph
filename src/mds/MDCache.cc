@@ -8444,6 +8444,15 @@ int MDCache::path_traverse(MDRequestRef& mdr, MDSContextFactory& cf,
       snapid = realm->resolve_snapname(path[depth], cur->ino());
       dout(10) << "traverse: snap " << path[depth] << " -> " << snapid << dendl;
       if (!snapid) {
+	// Another rank may have just created it.  Then it has told the clients
+	// at the same time as us, and one of them can be faster.
+	auto snapclient = mds->snapclient;
+	if (version_t tid = snapclient->get_pending_create(path[depth], cur->ino()); tid) {
+	  dout(7) << "traverse: waiting for the commit of snap table tid " << tid << dendl;
+	  mdr->mark_event("waiting for a snapshot to be committed");
+	  snapclient->wait_for_commit(tid, cf.build());
+	  return 1;
+	}
 	if (pdnvec)
 	  pdnvec->clear();   // do not confuse likes of rdlock_path_pin_ref();
 	return -CEPHFS_ENOENT;

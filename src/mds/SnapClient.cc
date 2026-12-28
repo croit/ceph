@@ -293,6 +293,24 @@ version_t SnapClient::get_pending_tid(snapid_t first, snapid_t last) const
   return tid;
 }
 
+version_t SnapClient::get_pending_create(std::string_view name,
+					 inodeno_t atino) const
+{
+  auto match = [&](const SnapInfo& info) {
+    return info.ino == atino ? info.name == name : info.get_long_name() == name;
+  };
+  for (const auto& [tid, info] : cached_pending_update) {
+    if (is_pending(tid) && !cached_snaps.count(info.snapid) && match(info))
+      return tid;
+  }
+  for (const auto& [tid, seq] : unnotified_commits) {
+    auto it = cached_snaps.find(seq);
+    if (it != cached_snaps.end() && match(it->second))
+      return tid;
+  }
+  return 0;
+}
+
 void SnapClient::wait_for_commit(version_t tid, MDSContext *c)
 {
   ceph_assert(is_pending(tid));
