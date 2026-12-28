@@ -8330,6 +8330,10 @@ void Server::_unlink_local(MDRequestRef& mdr, CDentry *dn, CDentry *straydn)
     mdcache->predirty_journal_parents(mdr, &le->metablob, in, dn->get_dir(), PREDIRTY_PRIMARY|PREDIRTY_DIR, -1);
     mdcache->predirty_journal_parents(mdr, &le->metablob, in, straydn->get_dir(), PREDIRTY_PRIMARY|PREDIRTY_DIR, 1);
 
+    // This has to come first.  It can add an old_inode to the inode, and that
+    // has to get into the journal, too.
+    mdcache->journal_cow_dentry(mdr.get(), &le->metablob, dn);
+
     pi.inode->update_backtrace();
     le->metablob.add_primary_dentry(straydn, in, true, true);
   } else {
@@ -8337,9 +8341,9 @@ void Server::_unlink_local(MDRequestRef& mdr, CDentry *dn, CDentry *straydn)
     mdcache->predirty_journal_parents(mdr, &le->metablob, in, dn->get_dir(), PREDIRTY_DIR, -1);
     mdcache->predirty_journal_parents(mdr, &le->metablob, in, 0, PREDIRTY_PRIMARY);
     mdcache->journal_dirty_inode(mdr.get(), &le->metablob, in);
+    mdcache->journal_cow_dentry(mdr.get(), &le->metablob, dn);
   }
 
-  mdcache->journal_cow_dentry(mdr.get(), &le->metablob, dn);
   le->metablob.add_null_dentry(dn, true);
 
   if (in->is_dir()) {
@@ -9664,6 +9668,14 @@ void Server::_rename_prepare(MDRequestRef& mdr,
   if (destdn->is_auth())
     mdcache->predirty_journal_parents(mdr, metablob, srci, destdn->get_dir(), flags, 1);
 
+  // Snapshots can need the dentries and the inodes as they were.  This has to
+  // come first.  It can add an old_inode to an inode, and that has to get into
+  // the journal with the inode, too.
+  if (destdn->is_auth() && !destdnl->is_null())
+    mdcache->journal_cow_dentry(mdr.get(), metablob, destdn, CEPH_NOSNAP, 0, destdnl);
+  if (srcdn->is_auth())
+    mdcache->journal_cow_dentry(mdr.get(), metablob, srcdn, CEPH_NOSNAP, 0, srcdnl);
+
   // add it all to the metablob
   // target inode
   if (!linkmerge) {
@@ -9713,9 +9725,7 @@ void Server::_rename_prepare(MDRequestRef& mdr,
   // dest
   if (srcdnl->is_remote()) {
     ceph_assert(!linkmerge);
-    if (destdn->is_auth() && !destdnl->is_null())
-      mdcache->journal_cow_dentry(mdr.get(), metablob, destdn, CEPH_NOSNAP, 0, destdnl);
-    else
+    if (!destdn->is_auth() || destdnl->is_null())
       destdn->first = mdcache->get_global_snaprealm()->get_newest_seq() + 1;
 
     if (destdn->is_auth())
@@ -9747,9 +9757,6 @@ void Server::_rename_prepare(MDRequestRef& mdr,
       }
     }
     
-    if (destdn->is_auth() && !destdnl->is_null())
-      mdcache->journal_cow_dentry(mdr.get(), metablob, destdn, CEPH_NOSNAP, 0, destdnl);
-
     destdn->first = mdcache->get_global_snaprealm()->get_newest_seq() + 1;
     {
       auto do_corruption = inject_rename_corrupt_dentry_first;
@@ -9782,7 +9789,6 @@ void Server::_rename_prepare(MDRequestRef& mdr,
   // src
   if (srcdn->is_auth()) {
     dout(10) << " journaling srcdn " << *srcdn << dendl;
-    mdcache->journal_cow_dentry(mdr.get(), metablob, srcdn, CEPH_NOSNAP, 0, srcdnl);
     // also journal the inode in case we need do peer rename rollback. It is Ok to add
     // both primary and NULL dentries. Because during journal replay, null dentry is
     // processed after primary dentry.

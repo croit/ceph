@@ -1343,6 +1343,56 @@ class TestSnapFlush(CephFSTestCase):
         for d, f in paths:
             self.assertEqual(b.read_file(f'{d}/.snap/s/{f}').strip(), 'old')
 
+    def test_snapshot_after_mds_failure(self):
+        """
+        That a snapshot keeps the old version of a file that is removed, renamed
+        or replaced, if the MDS fails before it has written the directory
+        """
+        a, b = self.mount_a, self.mount_b
+        a.run_shell(['mkdir', 'd', 'e'])
+        files = ['removed', 'renamed', 'replaced', 'moved']
+        for f in files:
+            a.write_file(f'd/{f}', f'old {f}')
+            if f != 'moved':
+                # The inode keeps its old versions if it has had hard links.
+                a.run_shell(['ln', f'd/{f}', f'e/{f}'])
+                a.run_shell(['rm', f'e/{f}'])
+        a.write_file('d/other', 'x')
+        a.run_shell(['sync'])
+        # The MDS does not truncate the removed files while they are open.  If
+        # they are opened after the snapshot has been taken, it makes the old
+        # versions then.
+        held = [self._open_rdwr(b, f'd/{f}') for f in ('removed', 'replaced')]
+        a.run_shell(['mkdir', 'd/.snap/s'])
+
+        a.run_shell(['rm', 'd/removed'])
+        a.run_shell(['mv', 'd/renamed', 'd/renamed2'])
+        a.run_shell(['mv', 'd/other', 'd/replaced'])
+        a.run_shell(['mv', 'd/moved', 'd/moved2'])
+        # The changes have to be in the journal, or the client does them again.
+        # "flush journal" would write the directories, too.
+        a.run_shell(['sync', 'd'])
+        self.fs.rank_fail()
+        self.fs.wait_for_daemons()
+        for p in held:
+            b.kill_background(p)
+        self.wait_until_true(
+            lambda: self.fs.rank_asok(['perf', 'dump', 'mds_cache'])
+            ['mds_cache']['strays_enqueued'] >= 2, timeout=60)
+
+        # The snapshot does not get these new versions.  The directory e has no
+        # snapshots.
+        a.run_shell(['mv', 'd/moved2', 'e/moved2'])
+        for f in ('d/renamed2', 'e/moved2'):
+            a.run_shell(['dd', 'if=/dev/zero', f'of={f}', 'bs=3', 'count=1',
+                         'conv=fsync'])
+
+        # with a client that does not remember the files
+        b.umount_wait()
+        b.mount_wait()
+        self.assertEqual({f: b.read_file(f'd/.snap/s/{f}') for f in files},
+                         {f: f'old {f}' for f in files})
+
     def test_multimds_reader_does_not_wait_for_next_tick(self):
         """
         That a rank writes its journal at once if a reader on another rank waits
