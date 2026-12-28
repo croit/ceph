@@ -11672,6 +11672,7 @@ void Server::handle_client_readdir_snapdiff(MDRequestRef& mdr)
       mdr->snapid_diff_other == CEPH_NOSNAP) {
     dout(10) << "reply to " << *req << " snapdiff -CEPHFS_EINVAL" << dendl;
     respond_to_request(mdr, -CEPHFS_EINVAL);
+    return;
   }
 
   dout(10) << __func__
@@ -11912,6 +11913,16 @@ void Server::wait_for_snapflush(MDRequestRef& mdr, CDir *dir, CDentry *dn,
   }
 }
 
+// What a file was like in a snapshot.  If it has or had hard links, then its
+// older versions are in old_inodes, and its dentries do not change with it.
+static const CInode::mempool_inode& get_inode_in_snap(const CInode *in,
+						      snapid_t snapid)
+{
+  if (snapid_t last = in->pick_old_inode(snapid); last)
+    return in->get_old_inodes()->at(last).inode;
+  return *in->get_inode();
+}
+
 bool Server::build_snap_diff(
   MDRequestRef& mdr,
   CDir* dir,
@@ -11970,6 +11981,24 @@ bool Server::build_snap_diff(
     return true;
   };
 
+  // Is the file different in the two snapshots?
+  auto changed = [&](const CInode *in_prev, const CInode *in) {
+    // Only the auth MDS has all versions.  If in doubt, say yes.
+    if (!in_prev->is_auth() || !in->is_auth()) {
+      return true;
+    }
+    const auto& a = get_inode_in_snap(in_prev, snapid_prev);
+    const auto& b = get_inode_in_snap(in, snapid);
+    if (a.mtime != b.mtime) {
+      return true;
+    }
+    // Leave out fifos, sockets and devices.  cephfs-mirror does not have them on
+    // the remote side, and cannot change their attributes there.
+    return (in->is_file() || in->is_symlink()) &&
+           (a.size != b.size || a.mode != b.mode || a.uid != b.uid ||
+            a.gid != b.gid);
+  };
+
   auto it = !skip_key ? dir->begin() : dir->upper_bound(*skip_key);
 
   while(it != dir->end()) {
@@ -12022,6 +12051,10 @@ bool Server::build_snap_diff(
 	dn->link_remote(dnl, in);
       } else if (dn->state_test(CDentry::STATE_BADREMOTEINO)) {
 	dout(10) << "skipping bad remote ino on " << *dn << dendl;
+	if (before.dn && before.dn->get_name() == dn->get_name()) {
+	  // it is still there, so do not report it as deleted
+	  before.reset();
+	}
 	continue;
       } else {
 	// touch everything i _do_ have
@@ -12064,10 +12097,9 @@ bool Server::build_snap_diff(
       }
     }
 
-    utime_t mtime = in->get_inode()->mtime;
-    SnapdiffEntryInfo current{dn, in, true, mtime};
+    SnapdiffEntryInfo current{dn, in, true};
     if (dn->first <= snapid_prev && dn->last >= snapid) {
-      if (in->is_dir()) {
+      if (in->is_dir() || changed(in, in)) {
         if (!insert_current(current)) {
           return false;
         }
@@ -12089,7 +12121,7 @@ bool Server::build_snap_diff(
         if (!insert_both(current)) {
           return false;
         }
-      } else if (before.mtime != mtime) {
+      } else if (changed(before.in, in)) {
         if (!insert_current(current, true)) {
           return false;
         }

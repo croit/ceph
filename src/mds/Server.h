@@ -518,7 +518,6 @@ private:
     CDentry* dn = nullptr;
     CInode* in = nullptr;
     bool exists = false;
-    utime_t mtime;
 
     void reset() {
       *this = SnapdiffEntryInfo();
