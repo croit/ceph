@@ -1831,6 +1831,50 @@ class TestSnapFlush(CephFSTestCase):
             self.assertEqual(self.fs.get_rank(rank=rank, status=now)['gid'],
                              self.fs.get_rank(rank=rank, status=status)['gid'])
 
+    def test_multimds_write_right_after_own_snapshot(self):
+        """
+        That a client knows its own snapshot when mkdir returns, also if it has
+        caps only from another rank than that of the directory
+        """
+        # messages from one rank to the other are up to 0.05 seconds late
+        for opt, val in (('type', 'mds'), ('probability', '1'), ('max', '0.05')):
+            self.config_set('mds', f'ms_inject_delay_{opt}', val)
+        self.fs.set_max_mds(2)
+        status = self.fs.wait_for_daemons()
+
+        self.mount_a.run_shell(['mkdir', '-p', 'p/d/e'])
+        self.mount_a.setfattr('p/d', 'ceph.dir.pin', '1')
+        self._wait_subtrees([('/p/d', 1)], status=status, rank=1)
+
+        # Any rank can answer when a client mounts the directory.  Rank 1 does it
+        # in every second case.
+        mounted = False
+        for i in range(20):
+            self.mount_b.umount_wait()
+            self.mount_b.mount_wait(cephfs_mntpt='/p/d')
+            self.mount_b.run_shell(['touch', 'f'])
+            ino = self.mount_a.path_to_ino('p/d')
+            client = int(self.mount_b.get_global_id())
+            caps = self.fs.rank_asok(['dump', 'inode', str(ino)], rank=0,
+                                     status=status)['client_caps']
+            if client not in [c['client_id'] for c in caps]:
+                mounted = True
+                break
+        self.assertTrue(mounted)
+
+        self.mount_b.run_python(dedent(f"""
+            import os
+            os.chdir("{self.mount_b.hostfs_mntpt}")
+            fd = os.open("f", os.O_RDWR)
+            for i in range(20):
+                os.pwrite(fd, b"old%02d" % i, 0)
+                os.mkdir(".snap/s%d" % i)
+                os.pwrite(fd, b"new%02d" % i, 0)
+                os.fsync(fd)
+            """))
+        got = [self.mount_a.read_file(f'p/d/.snap/s{i}/f') for i in range(20)]
+        self.assertEqual(got, [f'old{i:02d}' for i in range(20)])
+
     def test_multimds_rm_hard_links_while_snapshot_is_created(self):
         """
         That a rank with a replica of a file does not crash when several links

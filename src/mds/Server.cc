@@ -2441,7 +2441,10 @@ void Server::set_trace_dist(const ref_t<MClientReply> &reply,
   dout(20) << "set_trace_dist snapid " << snapid << dendl;
 
   // realm
-  if (snapid == CEPH_NOSNAP) {
+  // Also with a new snapshot: the client can have caps only from other ranks, and
+  // these tell it about the snapshot later than we do.
+  if (snapid == CEPH_NOSNAP ||
+      (in && mdr->client_request->get_op() == CEPH_MDS_OP_MKSNAP)) {
     SnapRealm *realm;
     if (in)
       realm = in->find_snaprealm();
