@@ -510,6 +510,7 @@ private:
     uint32_t offset_hash,
     unsigned req_flags,
     bufferlist& dirbl);
+  bool rdlock_primary_snaps(MDRequestRef& mdr, CInode *in);
   struct SnapdiffEntryInfo {
     CDentry* dn = nullptr;
     CInode* in = nullptr;

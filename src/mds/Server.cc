@@ -8067,6 +8067,19 @@ void Server::handle_peer_link_prep_ack(MDRequestRef& mdr, const cref_t<MMDSPeerR
 
 // UNLINK
 
+/*
+ * When a file loses its last remote link, it goes from the global snaprealm back
+ * to the one of its directory, and takes over the snapshots that this one has,
+ * see CInode::clear_snaprealm_global().  Wait for snapshots that are just being
+ * created there.  The path of the request is another one, so it does not lock
+ * them.
+ */
+bool Server::rdlock_primary_snaps(MDRequestRef& mdr, CInode *in)
+{
+  CInode *diri = in->get_projected_parent_dir()->get_inode();
+  return mds->locker->try_rdlock_snap_layout(diri, mdr, 2);
+}
+
 void Server::handle_client_unlink(MDRequestRef& mdr)
 {
   const cref_t<MClientRequest> &req = mdr->client_request;
@@ -8163,14 +8176,16 @@ void Server::handle_client_unlink(MDRequestRef& mdr)
 
   if (!mdr->more()->desti_srnode) {
     if (in->is_projected_snaprealm_global()) {
-      sr_t *new_srnode = in->prepare_new_srnode(0);
-      in->record_snaprealm_parent_dentry(new_srnode, nullptr, dn, dnl->is_primary());
       // dropping the last linkage or dropping the last remote linkage,
       // detch the inode from global snaprealm
       auto nlink = in->get_projected_inode()->nlink;
-      if (nlink == 1 ||
-	  (nlink == 2 && !dnl->is_primary() &&
-	   !in->get_projected_parent_dir()->inode->is_stray()))
+      const bool last_remote = nlink == 2 && !dnl->is_primary() &&
+	!in->get_projected_parent_dir()->inode->is_stray();
+      if (last_remote && !rdlock_primary_snaps(mdr, in))
+	return;
+      sr_t *new_srnode = in->prepare_new_srnode(0);
+      in->record_snaprealm_parent_dentry(new_srnode, nullptr, dn, dnl->is_primary());
+      if (nlink == 1 || last_remote)
 	in->clear_snaprealm_global(new_srnode);
       mdr->more()->desti_srnode = new_srnode;
     } else if (dnl->is_primary()) {
@@ -9090,14 +9105,16 @@ void Server::handle_client_rename(MDRequestRef& mdr)
   } else {
     if (oldin && !mdr->more()->desti_srnode) {
       if (oldin->is_projected_snaprealm_global()) {
-	sr_t *new_srnode = oldin->prepare_new_srnode(0);
-	oldin->record_snaprealm_parent_dentry(new_srnode, dest_realm, destdn, destdnl->is_primary());
 	// dropping the last linkage or dropping the last remote linkage,
 	// detch the inode from global snaprealm
 	auto nlink = oldin->get_projected_inode()->nlink;
-	if (nlink == 1 ||
-	    (nlink == 2 && !destdnl->is_primary() &&
-	     !oldin->get_projected_parent_dir()->inode->is_stray()))
+	const bool last_remote = nlink == 2 && !destdnl->is_primary() &&
+	  !oldin->get_projected_parent_dir()->inode->is_stray();
+	if (last_remote && !rdlock_primary_snaps(mdr, oldin))
+	  return;
+	sr_t *new_srnode = oldin->prepare_new_srnode(0);
+	oldin->record_snaprealm_parent_dentry(new_srnode, dest_realm, destdn, destdnl->is_primary());
+	if (nlink == 1 || last_remote)
 	  oldin->clear_snaprealm_global(new_srnode);
 	mdr->more()->desti_srnode = new_srnode;
       } else if (destdnl->is_primary()) {

@@ -556,17 +556,32 @@ void CInode::mark_snaprealm_global(sr_t *new_srnode)
 {
   ceph_assert(!is_dir());
   // 'last_destroyed' is no longer used, use it to store origin 'current_parent_since'
+  snapid_t newest_seq = mdcache->get_global_snaprealm()->get_newest_seq();
   new_srnode->last_destroyed = new_srnode->current_parent_since;
-  new_srnode->current_parent_since = mdcache->get_global_snaprealm()->get_newest_seq() + 1;
+  new_srnode->current_parent_since = newest_seq + 1;
+  // clients ignore the other values if the seq is not newer than what they have
+  new_srnode->seq = newest_seq;
   new_srnode->mark_parent_global();
 }
 
 void CInode::clear_snaprealm_global(sr_t *new_srnode)
 {
-  // restore 'current_parent_since'
-  new_srnode->current_parent_since = new_srnode->last_destroyed;
+  // The realm of the primary dentry's directory gets our parent again.  Take
+  // over the snapshots that it had so far ('last_destroyed' is the origin
+  // 'current_parent_since').
+  //
+  // Do not let 'current_parent_since' start there instead.  Clients add the
+  // parent's snapshots since then to our past_parent_snaps, which can have them
+  // as well.  A snap context that has a snapshot twice is not valid.
+  if (CDentry *pdn = get_projected_parent_dn()) {
+    auto& snaps = pdn->get_dir()->get_inode()->find_snaprealm()->get_snaps();
+    new_srnode->past_parent_snaps.insert(
+	snaps.lower_bound(new_srnode->last_destroyed), snaps.end());
+  }
+  snapid_t newest_seq = mdcache->get_global_snaprealm()->get_newest_seq();
+  new_srnode->current_parent_since = newest_seq + 1;
   new_srnode->last_destroyed = 0;
-  new_srnode->seq = mdcache->get_global_snaprealm()->get_newest_seq();
+  new_srnode->seq = newest_seq;
   new_srnode->clear_parent_global();
 }
 

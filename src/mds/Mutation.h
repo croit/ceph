@@ -415,9 +415,10 @@ struct MDRequestImpl : public MutationImpl {
   // -- i am a client (leader) request
   ceph::cref_t<MClientRequest> client_request; // client request (if any)
 
-  // tree and depth info of path1 and path2
-  inodeno_t dir_root[2] = {0, 0};
-  int dir_depth[2] = {-1, -1};
+  // tree and depth info of path1 and path2, and see
+  // Server::rdlock_primary_snaps()
+  inodeno_t dir_root[3] = {0, 0, 0};
+  int dir_depth[3] = {-1, -1, -1};
   file_layout_t dir_layout;
   // store up to two sets of dn vectors, inode pointers, for request path1 and path2.
   std::vector<CDentry*> dn[2];

@@ -656,7 +656,7 @@ class TestSnapFlush(CephFSTestCase):
     flush metadata for a snapshot, or has just done so.
     """
     CLIENTS_REQUIRED = 2
-    MDSS_REQUIRED = 1
+    MDSS_REQUIRED = 2
 
     def setUp(self):
         super().setUp()
@@ -979,3 +979,79 @@ class TestSnapFlush(CephFSTestCase):
         self.assertEqual(get.stdout.getvalue(), 'new')
         self.assertEqual(a.getfattr('d/f', 'user.k'), 'new')
         b.kill_background(p)
+
+    def _dump_snaptable(self):
+        return self.fs.rank_asok(['dump', 'snaps', '--server'])
+
+    def test_multimds_unlink_while_snapshot_is_created(self):
+        """
+        That a file gets a snapshot that is just being created in the directory
+        of its primary link when its last remote link is removed
+        """
+        self.fs.set_max_mds(2)
+        status = self.fs.wait_for_daemons()
+
+        self.mount_a.run_shell(['mkdir', '-p', 'p0/d0', 'p1/d1'])
+        self.mount_a.setfattr('p0', 'ceph.dir.pin', '0')
+        self.mount_a.setfattr('p1', 'ceph.dir.pin', '1')
+        self._wait_subtrees([('/p1', 1)], status=status, rank=1)
+        self.mount_a.write_file('p1/d1/f', 'old')
+        self.mount_a.run_shell(['ln', 'p1/d1/f', 'p0/d0/g'])
+        self.mount_a.run_shell(['sync'])
+
+        # rank 1 has got the id for its snapshot, but cannot commit it
+        self.fs.rank_asok(['config', 'set', 'mds_log_pause', 'true'], rank=1,
+                          status=status)
+        try:
+            snap = self.mount_a.run_shell(['mkdir', 'p1/d1/.snap/s1'],
+                                          wait=False)
+            self.wait_until_true(
+                lambda: self._dump_snaptable()['pending_update'], timeout=30)
+            time.sleep(1)
+            self.mount_b.run_shell(['mkdir', 'p0/d0/.snap/s2'])
+            unlink = self.mount_b.run_shell(['rm', 'p0/d0/g'], wait=False)
+            time.sleep(3)
+        finally:
+            self.fs.rank_asok(['config', 'set', 'mds_log_pause', 'false'],
+                              rank=1, status=status)
+        snap.wait()
+        unlink.wait()
+
+        # with a client that has not seen the file
+        self.mount_b.umount_wait()
+        self.mount_b.mount_wait()
+        self.mount_b.run_shell(['dd', 'if=/dev/zero', 'of=p1/d1/f', 'bs=3',
+                                'count=1', 'conv=notrunc,fsync'])
+        self.assertEqual(self.mount_b.read_file('p1/d1/.snap/s1/f').strip(),
+                         'old')
+
+    def test_write_after_hard_link_is_removed(self):
+        """
+        That clients can write to a file which had a second hard link when a
+        snapshot was taken.  The MDS must not name a snapshot twice, or the OSDs
+        refuse the writes with EINVAL.  (Only the kernel client uses the list
+        of snapshots as it gets it from the MDS.)
+        """
+        # directory with the snapshot, name to remove, name that stays
+        cases = [('.', 'd/g', 'd/f'), ('d', 'd/g', 'd/f'),
+                 ('.', 'd/f', 'd/g'), ('d', 'd/f', 'd/g')]
+        a, b = self.mount_a, self.mount_b
+        for i, (snapdir, gone, stays) in enumerate(cases):
+            a.run_shell(['mkdir', '-p', f't{i}/d'])
+            a.write_file(f't{i}/d/f', 'x')
+            a.run_shell(['ln', f't{i}/d/f', f't{i}/d/g'])
+            a.run_shell(['mkdir', f't{i}/{snapdir}/.snap/s1'])
+            a.run_shell(['rm', f't{i}/{gone}'])
+        a.run_shell(['sync'])
+
+        for snap in ('s2', 's3'):
+            for i, (snapdir, gone, stays) in enumerate(cases):
+                # right after a snapshot, a write can fail with EAGAIN
+                b.run_shell(['sleep', '1'])
+                b.run_shell(['dd', 'if=/dev/zero', f'of=t{i}/{stays}', 'bs=100',
+                             'count=1', 'oflag=sync'])
+                a.run_shell(['mkdir', f't{i}/{snapdir}/.snap/{snap}'])
+
+        for i, (snapdir, gone, stays) in enumerate(cases):
+            for snap in ('s1', 's2', 's3'):
+                a.run_shell(['rmdir', f't{i}/{snapdir}/.snap/{snap}'])

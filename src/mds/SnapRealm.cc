@@ -448,6 +448,14 @@ void SnapRealm::build_snap_trace() const
       if (srnode.is_parent_global()) {
 	auto p = past.lower_bound(srnode.current_parent_since);
 	past.erase(p, past.end());
+      } else if (!past.empty() && *past.rbegin() >= srnode.current_parent_since) {
+	// clear_snaprealm_global() used to leave inodes like this.  Clients
+	// would add the parent's snapshots since current_parent_since once more.
+	snapid_t since = *past.rbegin() + 1;
+	auto& snaps = parent->get_snaps();
+	past.insert(snaps.lower_bound(srnode.current_parent_since),
+		    snaps.lower_bound(since));
+	info.h.parent_since = since;
       }
     }
 
