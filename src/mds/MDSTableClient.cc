@@ -100,8 +100,8 @@ void MDSTableClient::handle_request(const cref_t<MMDSTableRequest> &m)
       dout(10) << "stray agree on " << reqid << " tid " << tid
 	       << ", sending ROLLBACK" << dendl;
       ceph_assert(!server_ready);
-      auto req = make_message<MMDSTableRequest>(table, TABLESERVER_OP_ROLLBACK, 0, tid);
-      mds->send_message_mds(req, mds->get_mds_map()->get_tableserver());
+      pending_rollback.erase(tid);
+      send_rollback(tid);
     }
     break;
 
@@ -132,8 +132,13 @@ void MDSTableClient::handle_request(const cref_t<MMDSTableRequest> &m)
       last_reqid = reqid;
 
     resend_queries();
-    resend_prepares();
+    // in the order in which they would have been sent, a prepare can be for
+    // something that is just being committed
     resend_commits();
+    for (auto t : pending_rollback)
+      send_rollback(t);
+    pending_rollback.clear();
+    resend_prepares();
     break;
 
   default:
@@ -202,6 +207,29 @@ void MDSTableClient::commit(version_t tid, LogSegment *ls)
     dout(10) << "tableserver is not ready yet, deferring request" << dendl;
 }
 
+
+/*
+ * The request ends without a commit, for example because the client has been
+ * evicted.  Without this the server would keep the update until we restart.
+ */
+void MDSTableClient::rollback(version_t tid)
+{
+  if (!prepared_update.erase(tid))
+    return;
+
+  dout(10) << "rollback " << tid << dendl;
+
+  if (server_ready)
+    send_rollback(tid);
+  else
+    pending_rollback.insert(tid);
+}
+
+void MDSTableClient::send_rollback(version_t tid)
+{
+  auto req = make_message<MMDSTableRequest>(table, TABLESERVER_OP_ROLLBACK, 0, tid);
+  mds->send_message_mds(req, mds->get_mds_map()->get_tableserver());
+}
 
 
 // recovery

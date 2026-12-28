@@ -2696,6 +2696,9 @@ void Server::dispatch_client_request(MDRequestRef& mdr)
   ceph_assert(!mdr->has_more() || mdr->more()->waiting_on_peer.empty());
 
   if (mdr->killed) {
+    // The snapserver has agreed only now, see request_cleanup().
+    if (mdr->has_more() && mdr->more()->stid)
+      mds->snapclient->rollback(mdr->more()->stid);
     // Should already be reset in request_cleanup().
     if (hide_batch_head_ceph_assert) {
       return;
@@ -11258,6 +11261,8 @@ void Server::handle_client_mksnap(MDRequestRef& mdr)
     CEPH_MDS_NOTIFY_CREATE | CEPH_MDS_NOTIFY_SET_ATTRIB, diri->is_dir());
 
   // journal the snaprealm changes
+  // request_kill() must not roll back what is going to be committed
+  mdr->committing = true;
   submit_mdlog_entry(le, new C_MDS_mksnap_finish(this, mdr, diri, info),
                      mdr, __func__);
   mdlog->flush();
@@ -11395,6 +11400,7 @@ void Server::handle_client_rmsnap(MDRequestRef& mdr)
     mds->get_nodeid(), diri, std::string(snapname),
     CEPH_MDS_NOTIFY_DELETE | CEPH_MDS_NOTIFY_SET_ATTRIB, diri->is_dir());
 
+  mdr->committing = true;   // as in handle_client_mksnap()
   submit_mdlog_entry(le, new C_MDS_rmsnap_finish(this, mdr, diri, snapid),
                      mdr, __func__);
   mdlog->flush();
@@ -11540,6 +11546,7 @@ void Server::handle_client_renamesnap(MDRequestRef& mdr)
   mdcache->journal_dirty_inode(mdr.get(), &le->metablob, diri);
 
   // journal the snaprealm changes
+  mdr->committing = true;   // as in handle_client_mksnap()
   submit_mdlog_entry(le, new C_MDS_renamesnap_finish(this, mdr, diri, snapid),
                      mdr, __func__);
   mdlog->flush();

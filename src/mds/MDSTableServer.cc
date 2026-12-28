@@ -200,8 +200,11 @@ void MDSTableServer::handle_rollback(const cref_t<MMDSTableRequest> &req)
 
   ceph_assert(g_conf()->mds_kill_mdstable_at != 8);
   version_t tid = req->get_tid();
-  ceph_assert(pending_for_mds.count(tid));
-  ceph_assert(!committing_tids.count(tid));
+  if (!pending_for_mds.count(tid) || committing_tids.count(tid)) {
+    // An mds that restarts sends it again if we have not written it yet.
+    dout(0) << "got rollback for tid " << tid << ", already done, ignoring" << dendl;
+    return;
+  }
 
   projected_version++;
   committing_tids.insert(tid);
@@ -209,6 +212,8 @@ void MDSTableServer::handle_rollback(const cref_t<MMDSTableRequest> &req)
   mds->mdlog->start_submit_entry(new ETableServer(table, TABLESERVER_OP_ROLLBACK, 0, MDS_RANK_NONE,
 						  tid, projected_version),
 				 new C_Rollback(this, req));
+  // others may wait to hear what becomes of it
+  mds->mdlog->flush();
 }
 
 void MDSTableServer::_rollback_logged(const cref_t<MMDSTableRequest> &req)
@@ -273,9 +278,16 @@ void MDSTableServer::_do_server_recovery()
 {
   dout(7) << __func__ << " " << active_clients <<  dendl;
   map<mds_rank_t, uint64_t> next_reqids;
+  std::vector<version_t> dead;
 
   for (auto p : pending_for_mds) {
     mds_rank_t who = p.second.mds;
+    if (mds->mdsmap->is_stopped(who)) {
+      // The rank does not exist any more.  It has committed all that it wanted
+      // to before it stopped.
+      dead.push_back(p.first);
+      continue;
+    }
     if (!active_clients.count(who))
       continue;
 
@@ -293,6 +305,11 @@ void MDSTableServer::_do_server_recovery()
     mds->send_message_mds(reply, p);
   }
   recovered = true;
+
+  for (auto tid : dead) {
+    dout(1) << __func__ << " rolling back tid " << tid << " of a stopped mds" << dendl;
+    handle_rollback(make_message<MMDSTableRequest>(table, TABLESERVER_OP_ROLLBACK, 0, tid));
+  }
 }
 
 void MDSTableServer::finish_recovery(set<mds_rank_t>& active)

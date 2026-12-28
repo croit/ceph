@@ -10006,6 +10006,9 @@ void MDCache::request_cleanup(MDRequestRef& mdr)
       mdr->clear_ambiguous_auth();
     if (!mdr->more()->waiting_for_finish.empty())
       mds->queue_waiters(mdr->more()->waiting_for_finish);
+    // a snap op that has been prepared, but not committed
+    if (mdr->more()->stid)
+      mds->snapclient->rollback(mdr->more()->stid);
    }
 
   request_drop_locks(mdr);

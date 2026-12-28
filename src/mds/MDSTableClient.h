@@ -15,6 +15,10 @@
 #ifndef CEPH_MDSTABLECLIENT_H
 #define CEPH_MDSTABLECLIENT_H
 
+#include <list>
+#include <map>
+#include <set>
+
 #include "include/types.h"
 #include "MDSContext.h"
 #include "mds_table_types.h"
@@ -34,6 +38,8 @@ public:
 
   void _prepare(bufferlist& mutation, version_t *ptid, bufferlist *pbl, MDSContext *onfinish);
   void commit(version_t tid, LogSegment *ls);
+  // give up a prepared update; does nothing if @tid is not agreed or committed
+  void rollback(version_t tid);
 
   void resend_commits();
   void resend_prepares();
@@ -84,6 +90,7 @@ protected:
 
   void handle_reply(class MMDSTableQuery *m);
   void _logged_ack(version_t tid);
+  void send_rollback(version_t tid);
 
   MDSRank *mds;
   int table;
@@ -94,6 +101,8 @@ protected:
 
   std::map<uint64_t, _pending_prepare> pending_prepare;
   std::map<version_t, uint64_t> prepared_update;
+  // to roll back when the server is ready
+  std::set<version_t> pending_rollback;
   std::list<_pending_prepare> waiting_for_reqid;
 
   // pending commits

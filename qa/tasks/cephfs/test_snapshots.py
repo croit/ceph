@@ -980,8 +980,97 @@ class TestSnapFlush(CephFSTestCase):
         self.assertEqual(a.getfattr('d/f', 'user.k'), 'new')
         b.kill_background(p)
 
+    def _evict_in_snap_op(self, mount, args, event, rank=0):
+        """
+        Evict the client while its request waits for the snapserver, or for the
+        journal of the rank that has the directory.
+        """
+        def asok(*cmd):
+            return self.fs.rank_asok(list(cmd), rank=rank)
+
+        addr = mount.get_global_addr()
+        # A new session with that rank needs its journal, too.
+        mount.run_shell(['ls', os.path.dirname(args[-1])])
+        asok('config', 'set', 'mds_log_pause', 'true')
+        try:
+            mount.run_shell(args, wait=False, check_status=False)
+            self.wait_until_true(lambda: event in str(asok('ops')), timeout=30)
+            self.run_ceph_cmd('osd', 'blocklist', 'add', addr)
+            self.wait_until_true(lambda: 'killing request' in str(asok('ops')),
+                                 timeout=30)
+        finally:
+            asok('config', 'set', 'mds_log_pause', 'false')
+        mount.umount_wait(force=True)
+        mount.mount_wait()
+
     def _dump_snaptable(self):
         return self.fs.rank_asok(['dump', 'snaps', '--server'])
+
+    def test_flush_after_snap_op_is_killed(self):
+        """
+        That a snapshot which is not created or removed after all, because the
+        client has been evicted, does not keep other clients waiting
+        """
+        a, b = self.mount_a, self.mount_b
+        a.run_shell(['mkdir', 'd', 'e'])
+        b.write_file('d/f', 'x')
+        b.run_shell(['sync'])
+        b.run_shell(['mkdir', 'd/.snap/s0'])
+
+        for i, op in enumerate(('mksnap', 'rmsnap')):
+            args = ['mkdir' if op == 'mksnap' else 'rmdir', 'e/.snap/x']
+            self._evict_in_snap_op(a, args, op)
+            # somebody else can do it
+            b.run_shell(['timeout', '60'] + args)
+
+            # The next flush for a snapshot is for one with a newer id than that
+            # of the killed operation, and the last one before is older.
+            size = 1000 * (i + 1)
+            b.run_shell(['timeout', '60', 'python3', '-c', dedent(f"""
+                import os
+                fd = os.open("d/f", os.O_RDWR)
+                os.write(fd, bytes({size}))
+                os.mkdir("d/.snap/s{i + 1}")
+                """)])
+            for path in ('d/f', f'd/.snap/s{i + 1}/f'):
+                out = a.run_shell(['timeout', '60', 'stat', '-c', '%s', path])
+                self.assertEqual(int(out.stdout.getvalue()), size)
+
+        snaps = self._dump_snaptable()
+        self.assertEqual(len(snaps['pending_update']), 0)
+        self.assertEqual(len(snaps['pending_destroy']), 0)
+
+    def test_multimds_snap_op_is_killed_in_journal(self):
+        """
+        That a snapshot is created, renamed or removed if the client is evicted
+        when that is on its way to the journal already
+        """
+        self.fs.set_max_mds(2)
+        status = self.fs.wait_for_daemons()
+
+        a, b = self.mount_a, self.mount_b
+        a.run_shell(['mkdir', '-p', 'p1/d'])
+        a.setfattr('p1', 'ceph.dir.pin', '1')
+        self._wait_subtrees([('/p1', 1)], status=status, rank=1)
+
+        for args, op, names in (
+                (['mkdir', 'p1/d/.snap/x'], 'mksnap', ['x']),
+                (['mv', 'p1/d/.snap/x', 'p1/d/.snap/y'], 'renamesnap', ['y']),
+                (['rmdir', 'p1/d/.snap/y'], 'rmsnap', [])):
+            self._evict_in_snap_op(a, args,
+                                   f'submit entry: handle_client_{op}', rank=1)
+            out = b.run_shell(['timeout', '60', 'ls', 'p1/d/.snap'])
+            self.assertEqual(out.stdout.getvalue().split(), names)
+            self.wait_until_true(
+                lambda: not self._dump_snaptable()['pending_update'] and
+                not self._dump_snaptable()['pending_destroy'], timeout=60)
+            self.assertEqual([s['name'] for s in self._dump_snaptable()['snaps']],
+                             names)
+            # the MDS did not restart
+            now = self.fs.status()
+            for rank in (0, 1):
+                self.assertEqual(self.fs.get_rank(rank=rank, status=now)['gid'],
+                                 self.fs.get_rank(rank=rank, status=status)['gid'])
 
     def test_snapshot_of_links_when_first_one_is_removed(self):
         """
