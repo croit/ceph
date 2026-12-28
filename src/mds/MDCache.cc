@@ -11434,9 +11434,10 @@ void MDCache::handle_dentry_unlink(const cref_t<MDentryUnlink> &m)
 	straydn->dir->link_primary_inode(straydn, in);
 
 	// in->first is lazily updated on replica; drag it forward so
-	// that we always keep it in sync with the dnq
-	ceph_assert(straydn->first >= in->first);
-	in->first = straydn->first;
+	// that we always keep it in sync with the dnq.  It is ahead of that if
+	// the auth has changed the inode once more, after a newer snapshot.
+	if (in->first < straydn->first)
+	  in->first = straydn->first;
 
 	// update subtree map?
 	if (in->is_dir()) 

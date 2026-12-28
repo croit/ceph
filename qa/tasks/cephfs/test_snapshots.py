@@ -1629,6 +1629,43 @@ class TestSnapFlush(CephFSTestCase):
         self.assertEqual(self.mount_b.read_file('p1/d1/.snap/s1/f').strip(),
                          'old')
 
+    def test_multimds_rm_hard_links_while_snapshot_is_created(self):
+        """
+        That a rank with a replica of a file does not crash when several links
+        of the file are removed, and a snapshot is created at the same time
+        """
+        self.fs.set_max_mds(2)
+        status = self.fs.wait_for_daemons()
+
+        self.mount_a.run_shell(['mkdir', '-p', 'p0/d0', 'p1/d1'])
+        self.mount_a.setfattr('p0', 'ceph.dir.pin', '0')
+        self.mount_a.setfattr('p1', 'ceph.dir.pin', '1')
+        self._wait_subtrees([('/p1', 1)], status=status, rank=1)
+        self.mount_a.write_file('p1/d1/f1', 'x')
+        self.mount_a.run_shell(['ln', 'p1/d1/f1', 'p1/d1/f2'])
+        self.mount_a.run_shell(['ln', 'p1/d1/f1', 'p0/d0/g'])
+        self.mount_a.run_shell(['sync'])
+        # rank 0 gets a replica
+        self.mount_b.run_shell(['stat', 'p0/d0/g'])
+
+        # rank 1 answers the client, but cannot tell rank 0 before it has
+        # written the journal
+        self.fs.rank_asok(['config', 'set', 'mds_log_pause', 'true'], rank=1,
+                          status=status)
+        try:
+            self.mount_a.run_shell(['timeout', '60', 'rm', 'p1/d1/f1'])
+            self.mount_b.run_shell(['timeout', '60', 'mkdir', 'p0/d0/.snap/s'])
+            self.mount_a.run_shell(['timeout', '60', 'rm', 'p1/d1/f2'])
+        finally:
+            self.fs.rank_asok(['config', 'set', 'mds_log_pause', 'false'],
+                              rank=1, status=status)
+        time.sleep(3)
+
+        # is it still there?
+        self.fs.rank_asok(['status'], rank=0, status=status)
+        self.assertEqual(self.mount_b.read_file('p0/d0/g').strip(), 'x')
+        self.assertEqual(self.mount_b.read_file('p0/d0/.snap/s/g').strip(), 'x')
+
     def test_write_after_hard_link_is_removed(self):
         """
         That clients can write to a file which had a second hard link when a

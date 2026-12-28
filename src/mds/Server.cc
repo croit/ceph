@@ -8537,8 +8537,9 @@ void Server::handle_peer_rmdir_prep(MDRequestRef& mdr)
   straydn->push_projected_linkage(in);
   dn->push_projected_linkage();
 
-  ceph_assert(straydn->first >= in->first);
-  in->first = straydn->first;
+  // see MDCache::handle_dentry_unlink()
+  if (in->first < straydn->first)
+    in->first = straydn->first;
 
   if (!in->has_subtree_root_dirfrag(mds->get_nodeid())) {
     dout(10) << " no auth subtree in " << *in << ", skipping journal" << dendl;
