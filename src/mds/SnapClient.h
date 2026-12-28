@@ -17,6 +17,8 @@
 
 #include <string_view>
 
+#include <functional>
+
 #include "common/ceph_time.h"
 #include "MDSTableClient.h"
 #include "snap.h"
@@ -111,6 +113,17 @@ public:
    * directory @atino (see SnapRealm::resolve_snapname()).
    */
   version_t get_pending_create(std::string_view name, inodeno_t atino) const;
+  /*
+   * Likewise for the create of any snap.
+   */
+  version_t get_pending_create() const;
+  /*
+   * The snaps in [@first, @last] that are being created, by us or by another
+   * rank, for a directory that @match returns true for.  Our snaprealms do not
+   * have them yet.
+   */
+  std::set<snapid_t> get_creating_snaps(snapid_t first, snapid_t last,
+					const std::function<bool(inodeno_t)>& match) const;
   /*
    * complete @c once this rank is notified that @tid committed, or once
    * @tid turns out to be rolled back

@@ -1601,6 +1601,7 @@ class TestSnapFlush(CephFSTestCase):
         self._wait_subtrees([('/p1', 1)], status=status, rank=1)
         self.mount_a.write_file('p1/d1/f', 'old')
         self.mount_a.run_shell(['ln', 'p1/d1/f', 'p0/d0/g'])
+        self.mount_a.run_shell(['mkdir', 'p0/other'])
         self.mount_a.run_shell(['sync'])
 
         # rank 1 has got the id for its snapshot, but cannot commit it
@@ -1612,13 +1613,17 @@ class TestSnapFlush(CephFSTestCase):
             self.wait_until_true(
                 lambda: self._dump_snaptable()['pending_update'], timeout=30)
             time.sleep(1)
-            self.mount_b.run_shell(['mkdir', 'p0/d0/.snap/s2'])
+            # it gets a higher id, so it has to wait for the first one
+            newer = self.mount_a.run_shell(['mkdir', 'p0/other/.snap/s2'],
+                                           wait=False)
             unlink = self.mount_b.run_shell(['rm', 'p0/d0/g'], wait=False)
             time.sleep(3)
+            self.assertFalse(newer.finished)
         finally:
             self.fs.rank_asok(['config', 'set', 'mds_log_pause', 'false'],
                               rank=1, status=status)
         snap.wait()
+        newer.wait()
         unlink.wait()
 
         # with a client that has not seen the file
@@ -1628,6 +1633,89 @@ class TestSnapFlush(CephFSTestCase):
                                 'count=1', 'conv=notrunc,fsync'])
         self.assertEqual(self.mount_b.read_file('p1/d1/.snap/s1/f').strip(),
                          'old')
+
+    def test_multimds_truncate_while_snapshot_is_created(self):
+        """
+        That a snapshot has the old data of a file with hard links that is
+        truncated at another rank before that rank knows the snapshot
+        """
+        self.fs.set_max_mds(2)
+        status = self.fs.wait_for_daemons()
+
+        self.mount_a.run_shell(['mkdir', '-p', 'p0/d0', 'p1/d1'])
+        self.mount_a.setfattr('p0', 'ceph.dir.pin', '0')
+        self.mount_a.setfattr('p1', 'ceph.dir.pin', '1')
+        self._wait_subtrees([('/p1', 1)], status=status, rank=1)
+        self.mount_a.write_file('p0/d0/f', 'old')
+        self.mount_a.run_shell(['ln', 'p0/d0/f', 'p1/d1/g'])
+        self.mount_a.run_shell(['sync'])
+
+        # rank 1 has got the id for its snapshot, but cannot commit it
+        self.fs.rank_asok(['config', 'set', 'mds_log_pause', 'true'], rank=1,
+                          status=status)
+        try:
+            snap = self.mount_a.run_shell(['mkdir', 'p1/d1/.snap/s'],
+                                          wait=False)
+            self.wait_until_true(
+                lambda: self._dump_snaptable()['pending_update'], timeout=30)
+            time.sleep(1)
+            truncate = self.mount_b.run_shell(['truncate', '-s', '1',
+                                               'p0/d0/f'], wait=False)
+            time.sleep(3)
+        finally:
+            self.fs.rank_asok(['config', 'set', 'mds_log_pause', 'false'],
+                              rank=1, status=status)
+        snap.wait()
+        truncate.wait()
+
+        self.mount_a.umount_wait()
+        self.mount_a.mount_wait()
+        self.assertEqual(self.mount_a.read_file('p1/d1/.snap/s/g').strip(),
+                         'old')
+        self.assertEqual(self.mount_a.read_file('p1/d1/g').strip(), 'o')
+
+    def test_multimds_snapshots_of_two_ranks_at_once(self):
+        """
+        That a file with hard links gets both snapshots if two ranks create one
+        at the same time, and the one that has got its id first is slower
+        """
+        self.fs.set_max_mds(2)
+        status = self.fs.wait_for_daemons()
+
+        self.mount_a.run_shell(['mkdir', '-p', 'p0/d0', 'p1/d1'])
+        self.mount_a.setfattr('p0', 'ceph.dir.pin', '0')
+        self.mount_a.setfattr('p1', 'ceph.dir.pin', '1')
+        self._wait_subtrees([('/p1', 1)], status=status, rank=1)
+        self.mount_a.write_file('p0/d0/f', 'old')
+        self.mount_a.run_shell(['ln', 'p0/d0/f', 'p1/d1/g'])
+        self.mount_a.run_shell(['sync'])
+
+        self.fs.rank_asok(['config', 'set', 'mds_log_pause', 'true'], rank=1,
+                          status=status)
+        try:
+            snaps = [self.mount_a.run_shell(['mkdir', 'p1/d1/.snap/s'],
+                                            wait=False)]
+            self.wait_until_true(
+                lambda: self._dump_snaptable()['pending_update'], timeout=30)
+            time.sleep(1)
+            snaps.append(self.mount_b.run_shell(['mkdir', 'p0/d0/.snap/t'],
+                                                wait=False))
+            time.sleep(3)
+        finally:
+            self.fs.rank_asok(['config', 'set', 'mds_log_pause', 'false'],
+                              rank=1, status=status)
+        for p in snaps:
+            p.wait()
+
+        # with a client that has not seen the file
+        self.mount_b.umount_wait()
+        self.mount_b.mount_wait()
+        self.mount_b.run_shell(['dd', 'if=/dev/zero', 'of=p0/d0/f', 'bs=3',
+                                'count=1', 'conv=notrunc,fsync'])
+        self.mount_b.umount_wait()
+        self.mount_b.mount_wait()
+        for f in ('p1/d1/.snap/s/g', 'p0/d0/.snap/t/f'):
+            self.assertEqual(self.mount_b.read_file(f).strip(), 'old', f)
 
     def test_multimds_move_out_of_snapshot(self):
         """

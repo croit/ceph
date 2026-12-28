@@ -1609,6 +1609,7 @@ CInode *MDCache::cow_inode(CInode *in, snapid_t last)
 
   if (!in->client_caps.empty()) {
     const set<snapid_t>& snaps = in->find_snaprealm()->get_snaps();
+    const set<snapid_t> creating = get_creating_snaps_above(in, oldin->first, last);
     // clone caps?
     for (auto &p : in->client_caps) {
       client_t client = p.first;
@@ -1627,6 +1628,8 @@ CInode *MDCache::cow_inode(CInode *in, snapid_t last)
 	     ++q) {
 	  in->add_need_snapflush(oldin, *q, client);
 	}
+	for (auto snapid : creating)
+	  in->add_need_snapflush(oldin, snapid, client);
       } else {
 	dout(10) << " ignoring client." << client << " cap follows " << cap->client_follows << dendl;
       }
@@ -1646,6 +1649,27 @@ CInode *MDCache::cow_inode(CInode *in, snapid_t last)
     }
   }
   return oldin;
+}
+
+/*
+ * Snapshots in [first, last] that @in will be in, but that our snaprealms do
+ * not have yet, because they are just being created.  We must not skip them if
+ * we know already a higher id.
+ */
+set<snapid_t> MDCache::get_creating_snaps_above(CInode *in, snapid_t first, snapid_t last)
+{
+  const bool global = in->is_projected_snaprealm_global();
+  return mds->snapclient->get_creating_snaps(first, last, [&](inodeno_t ino) {
+    if (global)
+      return true;   // it can have a link anywhere
+    for (CInode *p = in; p; ) {
+      if (p->ino() == ino)
+	return true;
+      CDir *dir = p->get_projected_parent_dir();
+      p = dir ? dir->get_inode() : nullptr;
+    }
+    return false;
+  });
 }
 
 void MDCache::journal_cow_dentry(MutationImpl *mut, EMetaBlob *metablob,
@@ -1717,7 +1741,8 @@ void MDCache::journal_cow_dentry(MutationImpl *mut, EMetaBlob *metablob,
       return;
     }
 
-    if (!realm->has_snaps_in_range(in->first, follows)) {
+    if (!realm->has_snaps_in_range(in->first, follows) &&
+	get_creating_snaps_above(in, in->first, follows).empty()) {
       dout(10) << "journal_cow_dentry no snapshot follows " << follows << " on " << *in << dendl;
       in->first = follows + 1;
       return;
@@ -1742,7 +1767,8 @@ void MDCache::journal_cow_dentry(MutationImpl *mut, EMetaBlob *metablob,
     snapid_t oldfirst = dn->first;
     dn->first = follows+1;
 
-    if (!realm->has_snaps_in_range(oldfirst, follows)) {
+    if (!realm->has_snaps_in_range(oldfirst, follows) &&
+	get_creating_snaps_above(dn->dir->get_inode(), oldfirst, follows).empty()) {
       dout(10) << "journal_cow_dentry no snapshot follows " << follows << " on " << *dn << dendl;
       CInode *head_in = nullptr;
       if (in && in->last != CEPH_NOSNAP)
@@ -1807,7 +1833,8 @@ void MDCache::cow_imported_inode(CInode *in)
     return;
   const snapid_t follows = get_global_snaprealm()->get_newest_seq();
   if (follows >= in->first &&
-      in->find_snaprealm()->has_snaps_in_range(in->first, follows))
+      (in->find_snaprealm()->has_snaps_in_range(in->first, follows) ||
+       !get_creating_snaps_above(in, in->first, follows).empty()))
     in->cow_old_inode(follows, false);
 }
 

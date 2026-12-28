@@ -311,6 +311,35 @@ version_t SnapClient::get_pending_create(std::string_view name,
   return 0;
 }
 
+version_t SnapClient::get_pending_create() const
+{
+  for (const auto& [tid, info] : cached_pending_update) {
+    if (is_pending(tid) && !cached_snaps.count(info.snapid))
+      return tid;
+  }
+  return 0;
+}
+
+set<snapid_t> SnapClient::get_creating_snaps(snapid_t first, snapid_t last,
+					     const std::function<bool(inodeno_t)>& match) const
+{
+  set<snapid_t> result;
+  for (const auto& [tid, info] : cached_pending_update) {
+    // a rename (TABLE_OP_UPDATE) carries an existing snapid
+    if (info.snapid >= first && info.snapid <= last &&
+	!cached_snaps.count(info.snapid) && !rolled_back_tids.count(tid) &&
+	match(info.ino))
+      result.insert(info.snapid);
+  }
+  for (const auto& [tid, seq] : unnotified_commits) {
+    auto it = cached_snaps.find(seq);
+    if (seq >= first && seq <= last &&
+	it != cached_snaps.end() && match(it->second.ino))
+      result.insert(seq);
+  }
+  return result;
+}
+
 void SnapClient::wait_for_commit(version_t tid, MDSContext *c)
 {
   ceph_assert(is_pending(tid));
@@ -424,6 +453,15 @@ void SnapClient::handle_mds_failure(mds_rank_t who)
   if (!unnotified_commits.empty())
     tid = std::max(tid, unnotified_commits.rbegin()->first);
   last_tid_at_failure = tid;
+
+  // Whoever waits has to look again, see Server::wait_for_older_snap_ops().
+  MDSContext::vec finished;
+  for (const auto& [t, waiters] : waiting_for_commit)
+    finished.insert(finished.end(), waiters.begin(), waiters.end());
+  waiting_for_commit.clear();
+  waiting_since.clear();
+  if (!finished.empty())
+    mds->queue_waiters(finished);
 }
 
 void SnapClient::handle_cluster_recovery()

@@ -193,6 +193,7 @@ public:
   void apply_allocated_inos(MDRequestRef& mdr, Session *session);
 
   void _try_open_ino(MDRequestRef& mdr, int r, inodeno_t ino);
+  bool wait_for_new_snapshot(MDRequestRef& mdr, CInode *in);
   CInode* rdlock_path_pin_ref(MDRequestRef& mdr, bool want_auth,
 			      bool no_want_auth=false);
   CDentry* rdlock_path_xlock_dentry(MDRequestRef& mdr, bool create,
@@ -293,6 +294,7 @@ public:
 		      CDentry *srcdn, CDentry *destdn, CDentry *straydn);
 
   void handle_client_lssnap(MDRequestRef& mdr);
+  bool wait_for_older_snap_ops(MDRequestRef& mdr, snapid_t seq);
   void handle_client_mksnap(MDRequestRef& mdr);
   void _mksnap_finish(MDRequestRef& mdr, CInode *diri, SnapInfo &info);
   void handle_client_rmsnap(MDRequestRef& mdr);

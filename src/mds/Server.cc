@@ -3736,6 +3736,27 @@ public:
   }
 };
 
+/*
+ * A file with hard links is in the snapshots of all of them, and the locks on
+ * the path are only above one.  The client may know a snapshot that another
+ * rank has just created, but we have not heard of it yet.
+ */
+bool Server::wait_for_new_snapshot(MDRequestRef& mdr, CInode *in)
+{
+  if (mdr->snapid != CEPH_NOSNAP || !in->is_projected_snaprealm_global())
+    return false;
+  version_t tid = mds->snapclient->get_pending_create();
+  if (!tid)
+    return false;
+
+  dout(7) << "waiting for the commit of snap table tid " << tid << " on " << *in << dendl;
+  mdr->mark_event("waiting for a snapshot to be committed");
+  mds->locker->drop_locks(mdr.get());
+  mdr->drop_local_auth_pins();
+  mds->snapclient->wait_for_commit(tid, new C_MDS_RetryRequest(mdcache, mdr));
+  return true;
+}
+
 /* If this returns null, the request has been handled
  * as appropriate: forwarded on, or the client's been replied to */
 CInode* Server::rdlock_path_pin_ref(MDRequestRef& mdr,
@@ -3806,6 +3827,9 @@ CInode* Server::rdlock_path_pin_ref(MDRequestRef& mdr,
 	mds->locker->notify_freeze_waiter(ref);
       return 0;
     }
+
+    if (wait_for_new_snapshot(mdr, ref))
+      return nullptr;
     mdr->auth_pin(ref);
   }
 
@@ -4759,6 +4783,9 @@ void Server::handle_client_openc(MDRequestRef& mdr)
     // it existed.
     ceph_assert(mdr.get()->is_rdlocked(&dn->lock));
 
+    // it can get truncated
+    if (wait_for_new_snapshot(mdr, mdr->in[0]))
+      return;
     handle_client_open(mdr);
     return;
   }
@@ -11177,6 +11204,27 @@ void Server::handle_client_lssnap(MDRequestRef& mdr)
 }
 
 
+/*
+ * Snapshots get their ids when they are prepared.  Commit them in this order.
+ * The global snaprealm and the clients look only at the highest id to see if
+ * there is something new, so they would miss a smaller one that comes later.
+ */
+bool Server::wait_for_older_snap_ops(MDRequestRef& mdr, snapid_t seq)
+{
+  // Do not stop here for as long as a rank is down.
+  if (!SnapClient::have_all_rejoined(*mds->mdsmap))
+    return false;
+
+  version_t tid = mds->snapclient->get_pending_tid(1, seq - 1);
+  if (!tid)
+    return false;
+
+  dout(10) << __func__ << " " << seq << " waits for tid " << tid << dendl;
+  mdr->mark_event("waiting for an older snapshot to be committed");
+  mds->snapclient->wait_for_commit(tid, new C_MDS_RetryRequest(mdcache, mdr));
+  return true;
+}
+
 // MKSNAP
 
 struct C_MDS_mksnap_finish : public ServerLogContext {
@@ -11299,6 +11347,9 @@ void Server::handle_client_mksnap(MDRequestRef& mdr)
   dout(10) << " stid " << stid << " snapid " << snapid << dendl;
 
   ceph_assert(mds->snapclient->get_cached_version() >= stid);
+
+  if (wait_for_older_snap_ops(mdr, snapid))
+    return;
 
   SnapPayload payload;
   if (req->get_data().length()) {
@@ -11463,6 +11514,9 @@ void Server::handle_client_rmsnap(MDRequestRef& mdr)
   dout(10) << " stid is " << stid << ", seq is " << seq << dendl;
 
   ceph_assert(mds->snapclient->get_cached_version() >= stid);
+
+  if (wait_for_older_snap_ops(mdr, seq))
+    return;
 
   // journal
   auto pi = diri->project_inode(mdr, false, true);
