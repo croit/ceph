@@ -9094,12 +9094,14 @@ void Server::handle_client_rename(MDRequestRef& mdr)
 
   if (linkmerge) {
     if (!mdr->more()->srci_srnode &&
-	srci->get_projected_inode()->nlink == 1 &&
 	srci->is_projected_snaprealm_global()) {
+      // destdn becomes the primary dentry.  Keep the snapshots that it is in,
+      // also if there are more links.
       sr_t *new_srnode = srci->prepare_new_srnode(0);
       srci->record_snaprealm_parent_dentry(new_srnode, nullptr, destdn, false);
 
-      srci->clear_snaprealm_global(new_srnode);
+      if (srci->get_projected_inode()->nlink == 1)
+	srci->clear_snaprealm_global(new_srnode);
       mdr->more()->srci_srnode = new_srnode;
     }
   } else {

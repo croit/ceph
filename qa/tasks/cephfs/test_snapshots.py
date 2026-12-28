@@ -983,6 +983,42 @@ class TestSnapFlush(CephFSTestCase):
     def _dump_snaptable(self):
         return self.fs.rank_asok(['dump', 'snaps', '--server'])
 
+    def test_snapshot_of_links_when_first_one_is_removed(self):
+        """
+        That a snapshot keeps the data of a file with hard links when its first
+        name is removed, and then the others until there is only one
+        """
+        a, b = self.mount_a, self.mount_b
+        a.run_shell(['mkdir', 'a', 'b', 'c'])
+        files = [f'f{i}' for i in range(4)]
+        for f in files:
+            a.write_file(f'a/{f}', 'old')
+            a.run_shell(['ln', f'a/{f}', f'b/{f}'])
+            a.run_shell(['ln', f'a/{f}', f'c/{f}'])
+        a.run_shell(['sync'])
+        a.run_shell(['mkdir', 'b/.snap/s', 'c/.snap/s'])
+
+        def wait_for_merge():
+            # One of the other links becomes the primary one.
+            a.run_shell(['ls', '-l', 'b', 'c'])
+            self.wait_until_equal(self._num_strays, expect_val=0, timeout=60)
+
+        a.run_shell(['rm'] + [f'a/{f}' for f in files])
+        wait_for_merge()
+        paths = []
+        for i, f in enumerate(files):
+            stays, gone = ('b', 'c') if i % 2 else ('c', 'b')
+            a.run_shell(['rm', f'{gone}/{f}'])
+            paths.append((stays, f))
+        wait_for_merge()
+
+        # with a client that has not seen the files
+        for d, f in paths:
+            b.run_shell(['dd', 'if=/dev/zero', f'of={d}/{f}', 'bs=3',
+                         'count=1', 'conv=notrunc,fsync'])
+        for d, f in paths:
+            self.assertEqual(b.read_file(f'{d}/.snap/s/{f}').strip(), 'old')
+
     def test_multimds_unlink_while_snapshot_is_created(self):
         """
         That a file gets a snapshot that is just being created in the directory
