@@ -3523,7 +3523,7 @@ bool Locker::should_defer_client_caps_for_snap(const cref_t<MClientCaps> &m)
     dout(7) << "handle_client_caps on " << ino << " tid " << m->get_client_tid()
 	    << " queued behind " << it->second.size()
 	    << " cap message(s) waiting for snap update" << dendl;
-    it->second.push_back(m);
+    it->second.push_back(new C_MDS_RetryMessage(mds, m));
     return true;
   }
 
@@ -3568,7 +3568,7 @@ bool Locker::should_defer_client_caps_for_snap(const cref_t<MClientCaps> &m)
   dout(7) << "handle_client_caps " << ceph_cap_op_name(m->get_op())
 	  << " follows " << follows << " on " << *head_in
 	  << ", waiting for snap update (snap table tid " << tid << ")" << dendl;
-  caps_waiting_for_snap[ino].push_back(m);
+  caps_waiting_for_snap[ino].push_back(new C_MDS_RetryMessage(mds, m));
   mds->snapclient->wait_for_commit(tid, new C_Locker_RetryClientCapsForSnap(this, ino));
   return true;
 }
@@ -3586,7 +3586,7 @@ void Locker::retry_client_caps_for_snap(inodeno_t ino)
 	   << " cap message(s)" << dendl;
   // in order: if the first one has to wait again, the rest queue behind it
   for (auto& m : msgs) {
-    (new C_MDS_RetryMessage(mds, m))->complete(0);
+    m->complete(0);
   }
 }
 
@@ -4001,6 +4001,12 @@ void Locker::process_request_cap_release(MDRequestRef& mdr, client_t client, con
   if (should_defer_client_cap_frozen(in)) {
     dout(7) << " frozen, deferring" << dendl;
     in->add_waiter(CInode::WAIT_UNFREEZE, new C_Locker_RetryRequestCapRelease(this, client, item));
+    return;
+  }
+  if (should_defer_cap_release_for_snap(ino)) {
+    // the client may have flushed something with these caps before
+    dout(7) << " a flush waits for snap update, deferring" << dendl;
+    caps_waiting_for_snap[ino].push_back(new C_Locker_RetryRequestCapRelease(this, client, item));
     return;
   }
     
@@ -4602,6 +4608,13 @@ void Locker::_do_cap_release(client_t client, inodeno_t ino, uint64_t cap_id,
     dout(7) << " freezing|frozen, deferring" << dendl;
     in->add_waiter(CInode::WAIT_UNFREEZE,
                   new C_Locker_RetryCapRelease(this, client, ino, cap_id, mseq, seq));
+    return;
+  }
+  if (should_defer_cap_release_for_snap(ino)) {
+    // as in process_request_cap_release()
+    dout(7) << " a flush waits for snap update, deferring" << dendl;
+    caps_waiting_for_snap[ino].push_back(
+	new C_Locker_RetryCapRelease(this, client, ino, cap_id, mseq, seq));
     return;
   }
   if (seq < cap->get_last_issue()) {

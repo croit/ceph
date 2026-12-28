@@ -73,6 +73,7 @@ public:
   virtual void handle_query_result(const cref_t<MMDSTableRequest> &m) = 0;
   virtual void handle_notify_prep(const cref_t<MMDSTableRequest> &m) = 0;
   virtual void notify_commit(version_t tid) = 0;
+  virtual void notify_rollback(version_t tid) = 0;
 protected:
   // prepares
   struct _pending_prepare {

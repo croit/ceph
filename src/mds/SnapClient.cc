@@ -12,6 +12,8 @@
  *
  */
 
+#include <algorithm>
+
 #include "MDSMap.h"
 #include "MDSRank.h"
 #include "msg/Messenger.h"
@@ -73,9 +75,21 @@ void SnapClient::handle_query_result(const cref_t<MMDSTableRequest> &m)
       if (last_destroyed > cached_last_destroyed)
 	cached_last_destroyed = last_destroyed;
 
+      // We have just started.  Our snaprealms are up to date, and the update of
+      // an op up to here may never come.
+      if (cached_version == 0)
+	last_tid_at_recovery = m->get_tid();
+
       cached_version = m->get_tid();
 
       note_unnotified_commits(prepared);
+
+      for (auto it = rolled_back_tids.begin(); it != rolled_back_tids.end(); ) {
+	if (cached_pending_update.count(*it) || cached_pending_destroy.count(*it))
+	  ++it;
+	else
+	  it = rolled_back_tids.erase(it);
+      }
     }
     break;
   default:
@@ -128,7 +142,7 @@ void SnapClient::handle_notify_prep(const cref_t<MMDSTableRequest> &m)
   mds->send_message(ack, m->get_connection());
 }
 
-void SnapClient::notify_commit(version_t tid)
+void SnapClient::note_commit(version_t tid)
 {
   dout(10) << __func__ << " tid " << tid << dendl;
 
@@ -148,8 +162,35 @@ void SnapClient::notify_commit(version_t tid)
   } else {
     ceph_abort();
   }
+}
 
+void SnapClient::notify_commit(version_t tid)
+{
+  note_commit(tid);
   unnotified_commits.erase(tid);
+  kick_commit_waiters();
+}
+
+/*
+ * Our snaprealms do not have the change yet.  They get it when that rank
+ * rejoins.  So whoever waits for the commit has to go on waiting, see
+ * handle_cluster_recovery().
+ */
+void SnapClient::notify_commit_by_resolve(version_t tid)
+{
+  if (is_pending(tid)) {
+    if (auto p = cached_pending_update.find(tid); p != cached_pending_update.end())
+      unnotified_commits[tid] = p->second.snapid;
+    else if (auto q = cached_pending_destroy.find(tid); q != cached_pending_destroy.end())
+      unnotified_commits[tid] = q->second.second;
+  }
+  note_commit(tid);
+}
+
+void SnapClient::notify_rollback(version_t tid)
+{
+  dout(10) << __func__ << " tid " << tid << dendl;
+  rolled_back_tids.insert(tid);
   kick_commit_waiters();
 }
 
@@ -210,6 +251,10 @@ bool SnapClient::is_pending(version_t tid) const
   if (committing_tids.count(tid)) {
     return false;
   }
+  // Clients cannot know an op of our own before we commit it.
+  if (prepared_update.count(tid) || rolled_back_tids.count(tid)) {
+    return false;
+  }
   return cached_pending_update.count(tid) || cached_pending_destroy.count(tid);
 }
 
@@ -261,6 +306,7 @@ void SnapClient::wait_for_commit(version_t tid, MDSContext *c)
      */
     dout(10) << __func__ << " tid " << tid << ", refreshing" << dendl;
     refresh(cached_version, nullptr);
+    waiting_since[tid] = ceph::coarse_mono_clock::now();
   }
   waiters.push_back(c);
 }
@@ -275,6 +321,7 @@ void SnapClient::kick_commit_waiters()
     }
     dout(10) << __func__ << " tid " << it->first << dendl;
     finished.insert(finished.end(), it->second.begin(), it->second.end());
+    waiting_since.erase(it->first);
     it = waiting_for_commit.erase(it);
   }
   if (!finished.empty()) {
@@ -295,8 +342,13 @@ std::vector<SnapClient::prepared_op_t> SnapClient::get_prepared_ops() const
       ops.push_back({tid, info.snapid, info.snapid, false});
     }
   }
-  for (const auto& [tid, p] : cached_pending_destroy) {
-    if (!committing_tids.count(tid)) {
+  for (auto it = cached_pending_destroy.begin(); it != cached_pending_destroy.end(); ++it) {
+    const auto& [tid, p] = *it;
+    // Somebody else is allowed to remove the snap?  Then this one is given up,
+    // and it does not say anything about it if the snap is gone.
+    bool again = std::any_of(std::next(it), cached_pending_destroy.end(),
+			     [&p](const auto& q) { return q.second.first == p.first; });
+    if (!committing_tids.count(tid) && !rolled_back_tids.count(tid) && !again) {
       ops.push_back({tid, p.first, p.second, true});
     }
   }
@@ -327,10 +379,69 @@ void SnapClient::note_unnotified_commits(const std::vector<prepared_op_t>& ops)
 	     << " seq " << op.seq
 	     << (committed ? " committed, not notified yet" : " rolled back")
 	     << dendl;
-    if (committed) {
+    if (committed && op.tid > last_tid_at_recovery) {
       unnotified_commits[op.tid] = op.seq;
     }
   }
+}
+
+bool SnapClient::have_all_rejoined(const MDSMap& mdsmap)
+{
+  std::set<mds_rank_t> ranks;
+  mdsmap.get_mds_set(ranks);
+  return std::all_of(ranks.begin(), ranks.end(), [&mdsmap](mds_rank_t r) {
+    return mdsmap.is_clientreplay_or_active_or_stopping(r);
+  });
+}
+
+void SnapClient::handle_mds_failure(mds_rank_t who)
+{
+  MDSTableClient::handle_mds_failure(who);
+
+  version_t tid = last_tid_at_failure;
+  if (!cached_pending_update.empty())
+    tid = std::max(tid, cached_pending_update.rbegin()->first);
+  if (!cached_pending_destroy.empty())
+    tid = std::max(tid, cached_pending_destroy.rbegin()->first);
+  if (!unnotified_commits.empty())
+    tid = std::max(tid, unnotified_commits.rbegin()->first);
+  last_tid_at_failure = tid;
+}
+
+void SnapClient::handle_cluster_recovery()
+{
+  last_tid_at_recovery = std::max(last_tid_at_recovery, last_tid_at_failure);
+  dout(10) << __func__ << ", not waiting for the update of ops up to tid "
+	   << last_tid_at_recovery << dendl;
+  unnotified_commits.erase(unnotified_commits.begin(),
+			   unnotified_commits.upper_bound(last_tid_at_recovery));
+  kick_commit_waiters();
+}
+
+void SnapClient::tick()
+{
+  if (waiting_for_commit.empty())
+    return;
+
+  dout(10) << __func__ << " still waiting for tid "
+	   << waiting_for_commit.begin()->first << ", refreshing" << dendl;
+  refresh(cached_version, nullptr);
+
+  // If an op is committed, its update must come soon.  Should it get lost for a
+  // reason that nobody has thought of, do not let clients wait for ever.
+  if (!have_all_rejoined(*mds->mdsmap))
+    return;
+  auto now = ceph::coarse_mono_clock::now();
+  bool give_up = false;
+  for (const auto& [tid, since] : waiting_since) {
+    if (now - since > std::chrono::minutes(2) && unnotified_commits.erase(tid)) {
+      mds->clog->warn() << "no update for snapshot table op " << tid
+			<< " within two minutes, not waiting for it any more";
+      give_up = true;
+    }
+  }
+  if (give_up)
+    kick_commit_waiters();
 }
 
 set<snapid_t> SnapClient::filter(const set<snapid_t>& snaps) const

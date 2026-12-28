@@ -752,6 +752,7 @@ void MDSRankDispatcher::tick()
     server->find_idle_sessions();
     server->evict_cap_revoke_non_responders();
     locker->tick();
+    snapclient->tick();
   }
 
   // log
@@ -2562,6 +2563,13 @@ void MDSRankDispatcher::handle_mds_map(
       }
     }
   }
+
+  // A request that is replayed for a client can wait for this, too.  So this
+  // must not depend on is_degraded(), which includes ourselves.
+  if (state >= MDSMap::STATE_CLIENTREPLAY &&
+      !SnapClient::have_all_rejoined(oldmap) &&
+      SnapClient::have_all_rejoined(*mdsmap))
+    snapclient->handle_cluster_recovery();
 
   if (oldmap.is_degraded() && !cluster_degraded && state >= MDSMap::STATE_ACTIVE) {
     dout(1) << "cluster recovered." << dendl;

@@ -1219,6 +1219,39 @@ class TestSnapFlush(CephFSTestCase):
                 self.assertEqual(self.fs.get_rank(rank=rank, status=now)['gid'],
                                  self.fs.get_rank(rank=rank, status=status)['gid'])
 
+    def test_multimds_flush_after_rank_is_added(self):
+        """
+        That an MDS that has just been added does not wait for the update about a
+        snapshot that has been created before
+        """
+        a, b = self.mount_a, self.mount_b
+        a.run_shell(['mkdir', '-p', 'd', 'e'])
+        b.write_file('d/f', 'x')
+        b.run_shell(['sync'])
+        b.run_shell(['mkdir', 'd/.snap/s0'])
+
+        # The snapserver does not write that this one is committed before the
+        # next tick, so the new rank sees it as pending.
+        self.config_set('mds', 'mds_tick_interval', 60)
+        time.sleep(6)   # it counts from the next tick on
+        a.run_shell(['mkdir', 'e/.snap/x'])
+        self.fs.set_max_mds(2)
+        status = self.fs.wait_for_daemons()
+        self.assertTrue(self._dump_snaptable()['pending_update'])
+        self.config_set('mds', 'mds_tick_interval', 5)
+
+        a.setfattr('d', 'ceph.dir.pin', '1')
+        self._wait_subtrees([('/d', 1)], status=status, rank=1, timeout=150)
+        b.run_shell(['timeout', '60', 'python3', '-c', dedent("""
+            import os
+            fd = os.open("d/f", os.O_RDWR)
+            os.write(fd, bytes(1000))
+            os.mkdir("d/.snap/s1")
+            """)])
+        for path in ('d/f', 'd/.snap/s1/f'):
+            out = a.run_shell(['timeout', '60', 'stat', '-c', '%s', path])
+            self.assertEqual(int(out.stdout.getvalue()), 1000)
+
     def test_snapshot_of_links_when_first_one_is_removed(self):
         """
         That a snapshot keeps the data of a file with hard links when its first

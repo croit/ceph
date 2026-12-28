@@ -218,6 +218,7 @@ void MDSTableClient::rollback(version_t tid)
     return;
 
   dout(10) << "rollback " << tid << dendl;
+  notify_rollback(tid);
 
   if (server_ready)
     send_rollback(tid);

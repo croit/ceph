@@ -173,6 +173,9 @@ public:
   // hold back a cap flush/flushsnap that follows a snap this rank has
   // prepared but not yet committed (see handle_client_caps).
   bool should_defer_client_caps_for_snap(const cref_t<MClientCaps> &m);
+  bool should_defer_cap_release_for_snap(inodeno_t ino) const {
+    return caps_waiting_for_snap.count(ino);
+  }
   void retry_client_caps_for_snap(inodeno_t ino);
 
   // caps_handled: only the dentry lease is left to be released
@@ -326,7 +329,7 @@ private:
 
   // cap messages held back by should_defer_client_caps_for_snap(), in
   // arrival order
-  std::map<inodeno_t, std::vector<cref_t<MClientCaps>>> caps_waiting_for_snap;
+  std::map<inodeno_t, MDSContext::vec> caps_waiting_for_snap;
 
   // Client writeable range removals not journaled yet.  The mutation holds
   // a pin, an auth pin and a filelock wrlock on each inode until its

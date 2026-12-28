@@ -17,10 +17,12 @@
 
 #include <string_view>
 
+#include "common/ceph_time.h"
 #include "MDSTableClient.h"
 #include "snap.h"
 #include "MDSContext.h"
 
+class MDSMap;
 class MDSRank;
 class LogSegment;
 
@@ -33,6 +35,9 @@ public:
   void handle_query_result(const cref_t<MMDSTableRequest> &m) override;
   void handle_notify_prep(const cref_t<MMDSTableRequest> &m) override;
   void notify_commit(version_t tid) override;
+  void notify_rollback(version_t tid) override;
+  // A rank that comes back has told us that it has committed @tid.
+  void notify_commit_by_resolve(version_t tid);
 
   void prepare_create(inodeno_t dirino, std::string_view name, utime_t stamp,
 		      version_t *pstid, bufferlist *pbl, MDSContext *onfinish) {
@@ -107,6 +112,15 @@ public:
    */
   void wait_for_commit(version_t tid, MDSContext *c);
 
+  // A rank that fails may have committed a snap op without telling us.  Its
+  // MMDSSnapUpdate does not come any more, but when all ranks have rejoined,
+  // our snaprealms are up to date.
+  static bool have_all_rejoined(const MDSMap& mdsmap);
+  void handle_mds_failure(mds_rank_t who);
+  void handle_cluster_recovery();
+  // ask from time to time what has become of an op that somebody waits for
+  void tick();
+
   void get_snaps(std::set<snapid_t>& snaps) const;
   std::set<snapid_t> filter(const std::set<snapid_t>& snaps) const;
   const SnapInfo* get_snap_info(snapid_t snapid) const;
@@ -128,10 +142,18 @@ private:
    * i.e. before this rank handled the MMDSSnapUpdate for them.
    */
   std::map<version_t, snapid_t> unnotified_commits;
+  // ops of our own that are given up, but still in the cache
+  std::set<version_t> rolled_back_tids;
+  // the last op that we knew when a rank failed
+  version_t last_tid_at_failure = 0;
+  // no MMDSSnapUpdate will come for older ops
+  version_t last_tid_at_recovery = 0;
 
   std::map<version_t, MDSContext::vec > waiting_for_version;
   std::map<version_t, MDSContext::vec > waiting_for_commit;
+  std::map<version_t, ceph::coarse_mono_time> waiting_since;
 
+  void note_commit(version_t tid);
   bool is_pending(version_t tid) const;
   void kick_commit_waiters();
 

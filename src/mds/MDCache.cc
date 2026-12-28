@@ -3392,8 +3392,13 @@ void MDCache::handle_resolve(const cref_t<MMDSResolve> &m)
     dout(10) << " noting " << get_mdstable_name(p.type)
 	     << " pending_commits " << p.pending_commits << dendl;
     MDSTableClient *client = mds->get_table_client(p.type);
-    for (const auto& q : p.pending_commits)
-      client->notify_commit(q);
+    for (const auto& q : p.pending_commits) {
+      if (p.type == TABLE_SNAP &&
+	  (mds->is_clientreplay() || mds->is_active() || mds->is_stopping()))
+	mds->snapclient->notify_commit_by_resolve(q);
+      else
+	client->notify_commit(q);
+    }
   }
   
   // did i get them all?
