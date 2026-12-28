@@ -1291,7 +1291,7 @@ int FileSyncMechanism::ll_copy_to_remote() {
     goto free_ptr;
   }
   file_worker->state = FileMirrorPool::FileWorker::ThreadState::FILE_FTRUNC;
-  r = ll_update_remote_stat();
+  r = ll_update_remote_stat(true);
   if (r < 0) {
     derr << ": failed to populate low level stat of remote cur entry"
             "entry= "
@@ -2802,7 +2802,7 @@ int SyncMechanism::ll_populate_remote_inode() {
   return 0;
 }
 
-int SyncMechanism::ll_update_remote_stat() {
+int SyncMechanism::ll_update_remote_stat(bool copied) {
   int mask = 0, r = 0;
   struct ceph_statx cstx = cur_entry->stx;
   struct ceph_statx& pstx = cur_entry->pstx;
@@ -2829,6 +2829,14 @@ int SyncMechanism::ll_update_remote_stat() {
       // mask |= (CEPH_SETATTR_MTIME | CEPH_SETATTR_SIZE);
       mask |= (CEPH_SETATTR_MTIME);
     }
+  }
+  if (copied) {
+    // writing has changed the mtime, also if it is the same in both snapshots
+    mask |= CEPH_SETATTR_MTIME;
+  }
+  if (mask & (CEPH_SETATTR_UID | CEPH_SETATTR_GID)) {
+    // a new owner clears suid and sgid
+    mask |= CEPH_SETATTR_MODE;
   }
   if (S_ISDIR(cstx.stx_mode)) {
     local_stat->inc_dir_scanned_count(sync_stat->current_stat,
@@ -3864,6 +3872,33 @@ int DirBruteDiffSync::ll_sync_current_entry() {
                      replayer->m_cct)
          << ": " << cpp_strerror(r) << dendl;
     return r;
+  }
+
+  if (S_ISDIR(cur_entry->stx.stx_mode)) {
+    // The mode and the owner came with the listing of the parent directory.  A
+    // client may still have had a change of them.  If the MDS was not sure,
+    // opening the directory asks it, and it waits for the client.  Do not use
+    // cur_entry->udirp, LL_DeleteMechanism needs it for the remote directory.
+    DirUniquePtr udirp;
+    r = replayer->ll_open_dirp(replayer->m_local_mount,
+                               cur_entry->fh.ll_info.c_info.inode, udirp,
+                               replayer->m_local_perms);
+    if (r == 0) {
+      r = ceph_ll_getattr(replayer->m_local_mount,
+                          cur_entry->fh.ll_info.c_info.inode.get(),
+                          &cur_entry->stx,
+                          CEPH_STATX_MODE | CEPH_STATX_UID | CEPH_STATX_GID |
+                              CEPH_STATX_SIZE | CEPH_STATX_MTIME,
+                          AT_SYMLINK_NOFOLLOW | AT_STATX_DONT_SYNC,
+                          replayer->m_local_perms);
+    }
+    if (r < 0) {
+      derr << ": failed to do low level opendir of cur snapshot's cur entry="
+           << abs_path(registry->dir_root, cur_entry->epath, fh.m_current.first,
+                       replayer->m_cct)
+           << ": " << cpp_strerror(r) << dendl;
+      return r;
+    }
   }
 
   r = ll_populate_prev_stat_and_prev_inode();

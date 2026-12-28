@@ -908,7 +908,7 @@ protected:
   int populate_current_stat(const PeerReplayer::FHandles &fh);
   int ll_populate_cur_stat_and_cur_inode();
   int ll_populate_prev_stat_and_prev_inode();
-  int ll_update_remote_stat();
+  int ll_update_remote_stat(bool copied = false);
   int ll_populate_remote_inode();
   bool ll_populate_remote_inode_with_diff_base();
   int ll_remote_file_op();
