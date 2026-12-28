@@ -9731,7 +9731,7 @@ struct dirent *Client::readdir(dir_result_t *d)
   // our callback fills the dirent and sets sr.full=true on first
   // call, and returns -1 the second time around.
   ret = readdir_r_cb(d, _readdir_single_dirent_cb, (void *)&sr);
-  if (ret < -1) {
+  if (ret < -1 || (ret == -1 && !sr.full)) {
     errno = -ret;  // this sucks.
     return (dirent *) NULL;
   }
@@ -9754,7 +9754,7 @@ int Client::readdirplus_r(dir_result_t *d, struct dirent *de,
   // our callback fills the dirent and sets sr.full=true on first
   // call, and returns -1 the second time around.
   int r = readdir_r_cb(d, _readdir_single_dirent_cb, (void *)&sr, want, flags, out);
-  if (r < -1)
+  if (r < -1 || (r == -1 && !sr.full)) // -1 is EPERM, too
     return r;
   if (out)
     *out = sr.inode;
@@ -9815,7 +9815,7 @@ int Client::readdir_snapdiff(dir_result_t* d1, snapid_t snap2,
     AT_STATX_DONT_SYNC,
     false,
     true);
-  if (ret < -1) {
+  if (ret < -1 || (ret == -1 && !sr.full)) {
     lderr(cct) << __func__ << " error: "
                << cpp_strerror(ret)
                << dendl;
