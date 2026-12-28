@@ -4021,6 +4021,7 @@ const char** MDSRankDispatcher::get_tracked_conf_keys() const
     "mds_cap_revoke_ack_expedite",
     "mds_cap_revoke_ack_expedite_extended",
     "mds_inject_client_caps_delay",
+    "mds_gather_buffered_writes",
     NULL
   };
   return KEYS;

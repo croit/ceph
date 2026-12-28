@@ -80,6 +80,7 @@ Locker::Locker(MDSRank *m, MDCache *c) :
   range_trim_batch = g_conf().get_val<uint64_t>("mds_client_range_trim_batch");
   range_trim_delay = g_conf().get_val<double>("mds_client_range_trim_delay");
   inject_client_caps_delay = g_conf().get_val<double>("mds_inject_client_caps_delay");
+  gather_buffered_writes = g_conf().get_val<bool>("mds_gather_buffered_writes");
 }
 
 void Locker::handle_conf_change(const std::set<std::string>& changed)
@@ -90,6 +91,8 @@ void Locker::handle_conf_change(const std::set<std::string>& changed)
     range_trim_delay = g_conf().get_val<double>("mds_client_range_trim_delay");
   if (changed.count("mds_inject_client_caps_delay"))
     inject_client_caps_delay = g_conf().get_val<double>("mds_inject_client_caps_delay");
+  if (changed.count("mds_gather_buffered_writes"))
+    gather_buffered_writes = g_conf().get_val<bool>("mds_gather_buffered_writes");
   if (changed.count("mds_cap_revoke_ack_expedite") && mds->get_cap_ack_expediter())
     mds->get_cap_ack_expediter()->set_enabled(
       g_conf().get_val<bool>("mds_cap_revoke_ack_expedite"));
@@ -2068,7 +2071,7 @@ void Locker::_finish_xlock(SimpleLock *lock, client_t xlocker, bool *pneed_issue
     // that EXCL gives only the loner. Going straight to EXCL would issue the
     // loner Fr/Fw while they're still being recalled, so gather instead.
     int other_issued = 0;
-    if (lock->get_cap_shift() && in->is_head())
+    if (gather_buffered_writes && lock->get_cap_shift() && in->is_head())
       in->get_caps_issued(nullptr, &other_issued, nullptr,
 			  lock->get_cap_shift(), lock->get_cap_mask());
     if (loner >= 0 && (xlocker < 0 || xlocker == loner) &&
@@ -5982,7 +5985,8 @@ void Locker::scatter_mix(ScatterLock *lock, bool *need_issue)
   // written yet and get zeros. Directories keep the direct path: there these
   // bits are async dirop caps, which no data depends on.
   bool need_cap_gather = false;
-  if (lock->get_state() == LOCK_LOCK && lock->get_cap_shift() &&
+  if (gather_buffered_writes &&
+      lock->get_state() == LOCK_LOCK && lock->get_cap_shift() &&
       in->is_file() && in->is_head()) {
     int issued = in->get_caps_issued(nullptr, nullptr, nullptr,
 				     lock->get_cap_shift(), lock->get_cap_mask());

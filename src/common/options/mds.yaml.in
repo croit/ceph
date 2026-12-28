@@ -1641,6 +1641,23 @@ options:
   see_also:
   - mds_cap_revoke_ack_expedite
   - ms_dispatch_throttle_bytes
+- name: mds_gather_buffered_writes
+  type: bool
+  level: advanced
+  desc: wait until clients have written back what they have buffered before
+    another client may read the file
+  long_desc: When several clients use a file and one of them writes, all of them
+    have to read from and write to the OSDs directly.  After a change of the
+    file's time stamps or size, the MDS used to allow that while a client could
+    still have written data in its buffer.  Another client that read the file
+    at that moment got zeros or old data, without an error.  With this option
+    the MDS takes back the permission to buffer first, and waits for the client
+    to write its data.  Set it to false to get the former behaviour.
+  default: true
+  services:
+  - mds
+  flags:
+  - runtime
 - name: mds_dump_cache_threshold_formatter
   type: size
   level: dev
