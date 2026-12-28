@@ -303,6 +303,7 @@ PeerReplayer::PeerReplayer(
 }
 
 PeerReplayer::~PeerReplayer() {
+  g_conf().remove_observer(this);
   delete m_asok_hook;
   PerfCounters *perf_counters = nullptr;
   std::swap(perf_counters, m_perf_counters);
@@ -643,8 +644,15 @@ void PeerReplayer::shutdown() {
   std::unique_lock locker(m_lock);
   ceph_assert(!m_stopping);
   m_stopping = true;
+  // The threads of the pool work for all peers and file systems of this daemon,
+  // and also for the next replayer of this peer.  Only drop our own files.
+  for (auto &[dir_root, registry] : m_registered) {
+    int sync_idx = registry->get_file_sync_queue_idx();
+    if (sync_idx >= 0) {
+      file_mirror_pool.deactivate_queue(sync_idx);
+    }
+  }
   locker.unlock();
-  file_mirror_pool.deactivate();
   dout(20) << dendl;
   {
     std::scoped_lock thread_map_locker(thread_map_lock);
@@ -3053,7 +3061,9 @@ notify_finish:
 void FileSyncMechanism::finish(int r) {
   int x = 0;
   if (r < 0) {
-     return;
+    // dropped: the snapshot must not count as synced
+    registry->set_failed(-ECANCELED);
+    return;
   }
   x = ((r == 0) ? sync_file() : ll_sync_file());
   if (x < 0) {
