@@ -1255,12 +1255,14 @@ class TestSnapFlush(CephFSTestCase):
         a.setfattr('p1', 'ceph.dir.pin', '1')
         self._wait_subtrees([('/p1', 1)], status=status, rank=1)
 
-        for args, op, names in (
-                (['mkdir', 'p1/d/.snap/x'], 'mksnap', ['x']),
-                (['mv', 'p1/d/.snap/x', 'p1/d/.snap/y'], 'renamesnap', ['y']),
-                (['rmdir', 'p1/d/.snap/y'], 'rmsnap', [])):
-            self._evict_in_snap_op(a, args,
-                                   f'submit entry: handle_client_{op}', rank=1)
+        for args, func, names in (
+                # the first snapshot of a directory needs the journal twice
+                (['mkdir', 'p1/d/.snap/x'], 'open_snaprealm_for_mksnap', []),
+                (['mkdir', 'p1/d/.snap/x'], 'handle_client_mksnap', ['x']),
+                (['mv', 'p1/d/.snap/x', 'p1/d/.snap/y'],
+                 'handle_client_renamesnap', ['y']),
+                (['rmdir', 'p1/d/.snap/y'], 'handle_client_rmsnap', [])):
+            self._evict_in_snap_op(a, args, f'submit entry: {func}', rank=1)
             out = b.run_shell(['timeout', '60', 'ls', 'p1/d/.snap'])
             self.assertEqual(out.stdout.getvalue().split(), names)
             self.wait_until_true(
@@ -1587,6 +1589,14 @@ class TestSnapFlush(CephFSTestCase):
         log.info(f"waited: {waited}")
         self.assertLess(max(waited), 5)
 
+    def _open_snaprealm(self, path):
+        """
+        The first snapshot of a directory does not get an id before the rank of
+        the directory has written its journal.  The next one does.
+        """
+        self.mount_a.run_shell(['mkdir', f'{path}/.snap/first'])
+        self.mount_a.run_shell(['rmdir', f'{path}/.snap/first'])
+
     def test_multimds_unlink_while_snapshot_is_created(self):
         """
         That a file gets a snapshot that is just being created in the directory
@@ -1602,6 +1612,7 @@ class TestSnapFlush(CephFSTestCase):
         self.mount_a.write_file('p1/d1/f', 'old')
         self.mount_a.run_shell(['ln', 'p1/d1/f', 'p0/d0/g'])
         self.mount_a.run_shell(['mkdir', 'p0/other'])
+        self._open_snaprealm('p1/d1')
         self.mount_a.run_shell(['sync'])
 
         # rank 1 has got the id for its snapshot, but cannot commit it
@@ -1648,6 +1659,7 @@ class TestSnapFlush(CephFSTestCase):
         self._wait_subtrees([('/p1', 1)], status=status, rank=1)
         self.mount_a.write_file('p0/d0/f', 'old')
         self.mount_a.run_shell(['ln', 'p0/d0/f', 'p1/d1/g'])
+        self._open_snaprealm('p1/d1')
         self.mount_a.run_shell(['sync'])
 
         # rank 1 has got the id for its snapshot, but cannot commit it
@@ -1688,6 +1700,7 @@ class TestSnapFlush(CephFSTestCase):
         self._wait_subtrees([('/p1', 1)], status=status, rank=1)
         self.mount_a.write_file('p0/d0/f', 'old')
         self.mount_a.run_shell(['ln', 'p0/d0/f', 'p1/d1/g'])
+        self._open_snaprealm('p1/d1')
         self.mount_a.run_shell(['sync'])
 
         self.fs.rank_asok(['config', 'set', 'mds_log_pause', 'true'], rank=1,
@@ -1780,6 +1793,43 @@ class TestSnapFlush(CephFSTestCase):
         self.assertEqual(self.mount_a.read_file('p0/links/.snap/s/g').strip(),
                          'old')
         self.assertEqual(self.mount_a.read_file('p0/links/g').strip(), 'o')
+
+    def test_multimds_first_snapshot_of_directory(self):
+        """
+        That the first snapshot of a directory is right if a client hears of it
+        from one rank, and from another one what is in there: a directory that
+        has a snapshot of its own, and files that the client has changed
+        """
+        self.fs.set_max_mds(2)
+        status = self.fs.wait_for_daemons()
+
+        self.mount_a.run_shell(['mkdir', '-p', 'p/d/e'])
+        self.mount_a.setfattr('p/d', 'ceph.dir.pin', '1')
+        self._wait_subtrees([('/p/d', 1)], status=status, rank=1)
+
+        self.mount_a.run_python(dedent(f"""
+            import os
+            os.chdir("{os.path.join(self.mount_a.hostfs_mntpt, 'p')}")
+            os.stat("d")    # so that rank 0 tells us about the snapshot
+            fds = [os.open(f, os.O_CREAT | os.O_RDWR) for f in ("d/g", "d/e/f")]
+            os.mkdir("d/e/.snap/s1")
+            for fd in fds:
+                os.pwrite(fd, b"one", 0)
+                os.fsync(fd)
+                os.pwrite(fd, b"two", 0)
+            os.mkdir("d/.snap/s2")
+            for fd in fds:
+                os.pwrite(fd, b"new", 0)
+                os.fsync(fd)
+            """))
+        for path, data in (('p/d/.snap/s2/g', 'two'), ('p/d/.snap/s2/e/f', 'two'),
+                           ('p/d/g', 'new'), ('p/d/e/f', 'new')):
+            self.assertEqual(self.mount_b.read_file(path), data, path)
+        # the MDS did not restart
+        now = self.fs.status()
+        for rank in (0, 1):
+            self.assertEqual(self.fs.get_rank(rank=rank, status=now)['gid'],
+                             self.fs.get_rank(rank=rank, status=status)['gid'])
 
     def test_multimds_rm_hard_links_while_snapshot_is_created(self):
         """

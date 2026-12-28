@@ -11261,6 +11261,75 @@ struct C_MDS_mksnap_finish : public ServerLogContext {
   }
 };
 
+class C_MDS_open_snaprealm_finish : public ServerLogContext {
+  CInode *diri;
+  MutationRef mut;
+public:
+  C_MDS_open_snaprealm_finish(Server *s, MDRequestRef& r, CInode *di, MutationRef& m) :
+    ServerLogContext(s, r), diri(di), mut(m) {}
+  void finish(int r) override {
+    server->_open_snaprealm_finish(mdr, diri, mut);
+  }
+};
+
+/*
+ * With several ranks, each of them tells the clients which of its files and
+ * snaprealms are in a new snaprealm.  But a client that has heard of the new
+ * snapshot from one rank does not look for changes any more when it hears from
+ * the next one (as of Linux 6.12).  It goes on with the old snap context for the
+ * snaprealms, and does not keep apart what it has not written out yet.  So data
+ * that is written later gets into the snapshot.
+ *
+ * Open the snaprealm before the first snapshot.  Then the snapshot is just an
+ * update of a snaprealm that the clients know, and one rank is enough to tell
+ * them.  The other ranks have some time to tell them about the snaprealm: all of
+ * them have to agree to the snapshot (see MDSTableServer::_prepare_logged()),
+ * and then it goes to the journal.
+ */
+void Server::open_snaprealm_for_mksnap(MDRequestRef& mdr, CInode *diri)
+{
+  dout(10) << __func__ << " " << *mdr << " " << *diri << dendl;
+
+  MutationRef mut(new MutationImpl());
+  mut->ls = mdlog->get_current_segment();
+  mut->auth_pin(diri);
+
+  auto pi = diri->project_inode(mut, false, true);
+  pi.inode->version = diri->pre_dirty();
+  // Like for a quota.  Do not take the newest seq, other ranks may not know that
+  // yet, see the asserts in MDCache::journal_cow_dentry().
+  pi.snapnode->created = diri->find_snaprealm()->get_newest_seq();
+  pi.snapnode->seq = 1;
+
+  EUpdate *le = new EUpdate(mdlog, "open snaprealm");
+  mdlog->start_entry(le);
+  mdcache->predirty_journal_parents(mut, &le->metablob, diri, 0, PREDIRTY_PRIMARY);
+  mdcache->journal_dirty_inode(mut.get(), &le->metablob, diri);
+
+  // request_kill() must not drop the locks before that is applied
+  mdr->committing = true;
+  submit_mdlog_entry(le, new C_MDS_open_snaprealm_finish(this, mdr, diri, mut),
+                     mdr, __func__);
+  mdlog->flush();
+}
+
+void Server::_open_snaprealm_finish(MDRequestRef& mdr, CInode *diri, MutationRef& mut)
+{
+  dout(10) << __func__ << " " << *mdr << " " << *diri << dendl;
+
+  mut->apply();
+  mdcache->send_snap_update(diri, 0, CEPH_SNAP_OP_SPLIT);
+  mdcache->do_realm_invalidate_and_update_notify(diri, CEPH_SNAP_OP_SPLIT);
+  mds->locker->drop_locks(mut.get());
+  mut->cleanup();
+
+  mdr->committing = false;
+  if (mdr->killed)
+    mdcache->request_cleanup(mdr);
+  else
+    mds->queue_waiter(new C_MDS_RetryRequest(mdcache, mdr));
+}
+
 /* This function takes responsibility for the passed mdr*/
 void Server::handle_client_mksnap(MDRequestRef& mdr)
 {
@@ -11329,7 +11398,7 @@ void Server::handle_client_mksnap(MDRequestRef& mdr)
 
   // check if we can create any more snapshots
   // we don't allow any more if we are already at or beyond the limit
-  if (diri->snaprealm) {
+  if (diri->snaprealm && !diri->snaprealm->srnode.snaps.empty()) {
     // do not count those that are older than the directory, see
     // CInode::prepare_new_srnode()
     const auto& snaps = diri->snaprealm->get_snaps();
@@ -11351,6 +11420,12 @@ void Server::handle_client_mksnap(MDRequestRef& mdr)
       snapname.length() > snapshot_name_max ||
       snapname[0] == '_') {
     respond_to_request(mdr, -CEPHFS_EINVAL);
+    return;
+  }
+
+  // is it the first one here?
+  if (!diri->snaprealm && mds->mdsmap->get_num_in_mds() > 1) {
+    open_snaprealm_for_mksnap(mdr, diri);
     return;
   }
 

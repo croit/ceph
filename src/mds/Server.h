@@ -295,6 +295,8 @@ public:
 
   void handle_client_lssnap(MDRequestRef& mdr);
   bool wait_for_older_snap_ops(MDRequestRef& mdr, snapid_t seq);
+  void open_snaprealm_for_mksnap(MDRequestRef& mdr, CInode *diri);
+  void _open_snaprealm_finish(MDRequestRef& mdr, CInode *diri, MutationRef& mut);
   void handle_client_mksnap(MDRequestRef& mdr);
   void _mksnap_finish(MDRequestRef& mdr, CInode *diri, SnapInfo &info);
   void handle_client_rmsnap(MDRequestRef& mdr);
