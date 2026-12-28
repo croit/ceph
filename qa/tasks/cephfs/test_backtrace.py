@@ -1,4 +1,8 @@
 
+import os
+import time
+from textwrap import dedent
+
 from tasks.cephfs.cephfs_test_case import CephFSTestCase
 from tasks.cephfs.filesystem import ObjectNotFound
 
@@ -100,6 +104,41 @@ class TestBacktrace(CephFSTestCase):
         # we don't update the layout in all the old pools whenever it changes
         old_pool_layout = self.fs.read_layout(file_ino, pool=old_data_pool_name)
         self.assertEqual(old_pool_layout['object_size'], 4194304)
+
+    def test_backtrace_does_not_change_mtime(self):
+        """
+        That a file keeps its mtime when the MDS fails after it has stored the
+        backtrace, and the client that has the file open does not come back.
+        The MDS takes the mtime from the data objects then.
+        """
+        self.config_set('mds', 'mds_reconnect_timeout', '5')
+        path = os.path.join(self.mount_a.hostfs_mntpt, "file")
+        p = self.mount_a._run_python(dedent(f"""
+            import os, time
+            with open("{path}", "w") as f:
+                f.write("content")
+                f.flush()
+                os.fsync(f.fileno())
+                while True:
+                    time.sleep(1)
+            """))
+        self.mount_a.background_procs.append(p)
+        self.mount_a.wait_for_visible("file")
+        time.sleep(1)
+        mtime = self.mount_a.stat("file")["st_mtime"]
+        file_ino = self.mount_a.path_to_ino("file")
+
+        time.sleep(3)
+        self.fs.mds_asok(["flush", "journal"])
+        backtrace = self.fs.read_backtrace(file_ino)
+        self.assertEqual(['file'], [a['dname'] for a in backtrace['ancestors']])
+
+        self.mount_a.kill()
+        self.fs.rank_fail()
+        self.fs.wait_for_daemons()
+        self.mount_a.kill_cleanup()
+        self.mount_a.mount_wait()
+        self.assertEqual(self.mount_a.stat("file")["st_mtime"], mtime)
 
     def test_backtrace_flush_on_deleted_data_pool(self):
         """

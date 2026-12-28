@@ -1386,8 +1386,10 @@ void CInode::_commit_ops(int r, C_GatherBuilder &gather_bld,
     ObjectOperation obj_op;
     object_locator_t oloc(op.get_pool());
     op.update(obj_op, bt);
+    // Do not change the mtime of the object, like when we truncate it.  File
+    // recovery takes the mtime of the file from there.
     mdcache->mds->objecter->mutate(oid, oloc, obj_op, snapc,
-                                   ceph::real_clock::now(),
+                                   ceph::real_time::min(),
                                    0, gather_bld.new_sub());
   }
 }
@@ -4723,8 +4725,9 @@ void CInode::validate_disk_state(CInode::validated_data *results,
         encode(tag, tag_bl);
         scrub_tag.setxattr("scrub_tag", tag_bl);
         SnapContext snapc;
+        // as for the backtrace, see CInode::_commit_ops()
         in->mdcache->mds->objecter->mutate(oid, object_locator_t(pool), scrub_tag, snapc,
-					   ceph::real_clock::now(),
+					   ceph::real_time::min(),
 					   0, NULL);
         if (in->mdcache->mds->logger)
           in->mdcache->mds->logger->inc(l_mds_scrub_set_tag);
