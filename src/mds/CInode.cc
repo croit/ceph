@@ -34,6 +34,7 @@
 #include "snap.h"
 
 #include "LogSegment.h"
+#include "SnapClient.h"
 
 #include "common/Clock.h"
 
@@ -523,7 +524,9 @@ sr_t *CInode::prepare_new_srnode(snapid_t snapid)
     new_srnode = new sr_t();
     new_srnode->seq = snapid;
     new_srnode->created = snapid;
-    new_srnode->current_parent_since = get_oldest_snap();
+    // A directory can contain files that are older than itself.
+    if (!is_dir())
+      new_srnode->current_parent_since = get_oldest_snap();
     SnapRealm *sr = find_snaprealm();
     dout(20) << __func__ << ": inheriting change_attr from " << *sr
              << dendl;
@@ -600,6 +603,42 @@ void CInode::project_snaprealm_past_parent(SnapRealm *newparent)
 }
 
 
+/*
+ * We get or lose a snapshot of our own, and get the new @seq.  Take over those of
+ * our parent, which we have anyway.  Clients that know our snaprealm look at
+ * past_parent_snaps only if the seq gets higher, as it does now.  If it is the
+ * highest one until we leave our parent, that would be too late.
+ */
+void CInode::record_snaprealm_parent_snaps(sr_t *new_snap, snapid_t seq)
+{
+  SnapRealm *parent = snaprealm ? snaprealm->parent : find_snaprealm();
+  if (!parent || new_snap->is_parent_global())
+    return;
+
+  // but not those that have been removed
+  auto& past = new_snap->past_parent_snaps;
+  past = mdcache->mds->snapclient->filter(past);
+  const set<snapid_t>& snaps = parent->get_snaps();
+  past.insert(snaps.lower_bound(new_snap->current_parent_since), snaps.end());
+  // The snaplocks above us are held, so our parent cannot get an older one now.
+  // A later parent can have our own snapshots, though.  Do not get them twice.
+  new_snap->current_parent_since = seq + 1;
+}
+
+/*
+ * We are an empty directory that is going to be removed.  It does not contain
+ * files any more that are older than itself (see prepare_new_srnode()).  So it
+ * has to stay in the stray directory only for the snapshots that it is in.
+ */
+void CInode::forget_snaps_before_dir(sr_t *new_snap)
+{
+  ceph_assert(is_dir());
+  const snapid_t oldest = get_oldest_snap();
+  auto& past = new_snap->past_parent_snaps;
+  past.erase(past.begin(), past.lower_bound(oldest));
+  new_snap->current_parent_since = std::max(new_snap->current_parent_since, oldest);
+}
+
 /* if newparent != parent, add parent to past_parents
  if parent DNE, we need to find what the parent actually is and fill that in */
 void CInode::record_snaprealm_past_parent(sr_t *new_snap, SnapRealm *newparent)
@@ -613,6 +652,7 @@ void CInode::record_snaprealm_past_parent(sr_t *new_snap, SnapRealm *newparent)
   }
 
   if (newparent != oldparent) {
+    const snapid_t newest = mdcache->get_global_snaprealm()->get_newest_seq();
     snapid_t oldparentseq = oldparent->get_newest_seq();
     if (oldparentseq + 1 > new_snap->current_parent_since) {
       // copy old parent's snaps
@@ -620,10 +660,15 @@ void CInode::record_snaprealm_past_parent(sr_t *new_snap, SnapRealm *newparent)
       auto p = snaps.lower_bound(new_snap->current_parent_since);
       if (p != snaps.end())
 	new_snap->past_parent_snaps.insert(p, snaps.end());
+      // Clients that know us take them over only if our seq gets higher.  One
+      // more is enough.  Do not take the newest one, other ranks may not know
+      // that yet, see the asserts in MDCache::journal_cow_dentry().
       if (oldparentseq > new_snap->seq)
 	new_snap->seq = oldparentseq;
+      else if (snaprealm && new_snap->seq < newest)
+	new_snap->seq = new_snap->seq + 1;
     }
-    new_snap->current_parent_since = mdcache->get_global_snaprealm()->get_newest_seq() + 1;
+    new_snap->current_parent_since = newest + 1;
   }
 }
 
@@ -3669,6 +3714,16 @@ int CInode::get_caps_issued(int *ploner, int *pother, int *pxlocker,
   if (pother) *pother = (other >> shift) & mask;
   if (pxlocker) *pxlocker = (xlocker >> shift) & mask;
   return (c >> shift) & mask;
+}
+
+// Has a client other than @client the file open for writing?
+bool CInode::is_written_by_others(client_t client) const
+{
+  for (const auto &p : client_caps) {
+    if (p.first != client && (p.second.wanted() & CEPH_CAP_FILE_WR))
+      return true;
+  }
+  return false;
 }
 
 bool CInode::is_any_caps_wanted() const

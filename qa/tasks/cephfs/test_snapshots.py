@@ -1343,6 +1343,115 @@ class TestSnapFlush(CephFSTestCase):
         for d, f in paths:
             self.assertEqual(b.read_file(f'{d}/.snap/s/{f}').strip(), 'old')
 
+    def test_snapshot_of_files_in_new_directory(self):
+        """
+        That a snapshot keeps the data of a file that is moved to a directory
+        that is newer than the snapshot, when this directory gets a snapshot,
+        or leaves the directory with the snapshots
+        """
+        a, b = self.mount_a, self.mount_b
+        a.run_shell(['mkdir', 'd', 'e'])
+        for f in ('f1', 'f2'):
+            a.write_file(f'd/{f}', 'old')
+        a.run_shell(['sync'])
+        a.run_shell(['mkdir', 'd/.snap/s'])
+
+        a.run_shell(['mkdir', 'd/new1', 'd/new2'])
+        a.run_shell(['mv', 'd/f1', 'd/new1/f1'])
+        a.run_shell(['mv', 'd/f2', 'd/new2/f2'])
+        a.run_shell(['mkdir', 'd/new1/.snap/s1'])
+        a.run_shell(['mv', 'd/new2', 'e/new2'])
+
+        # with a client that has not seen the files
+        for f in ('d/new1/f1', 'e/new2/f2'):
+            b.run_shell(['dd', 'if=/dev/zero', f'of={f}', 'bs=3', 'count=1',
+                         'conv=notrunc,fsync'])
+        for f in ('d/.snap/s/f1', 'd/.snap/s/f2', 'd/new1/.snap/s1/f1'):
+            self.assertEqual(b.read_file(f).strip(), 'old', f)
+        # The new directories were not there yet.
+        self.assertEqual(b.ls('d/.snap/s'), ['f1', 'f2'])
+        self.assertEqual(b.ls('d/new1/.snap'), ['s1'])
+        self.assertEqual(b.ls('e/new2/.snap'), [])
+
+    def test_new_directory_in_directory_with_snapshots(self):
+        """
+        That the snapshots of the parent that are older than a directory do not
+        keep it when it is removed, and do not count for its limit
+        """
+        a = self.mount_a
+        a.run_shell(['mkdir', 'd'])
+        a.run_shell(['mkdir'] + [f'd/.snap/s{i}' for i in range(3)])
+
+        a.run_shell(['mkdir', 'd/new'])
+        a.setfattr('d/new', 'ceph.quota.max_files', '100')
+        a.run_shell(['rmdir', 'd/new'])
+        # A client keeps it, too, and with a snaprealm it has to be written back.
+        a.umount_wait()
+        self.fs.rank_asok(['flush', 'journal'])
+        self.wait_until_equal(self._num_strays, expect_val=0, timeout=60)
+        a.mount_wait()
+
+        self.config_set('mds', 'mds_max_snaps_per_dir', 3)
+        a.run_shell(['mkdir', 'd/new'])
+        a.run_shell(['mkdir'] + [f'd/new/.snap/t{i}' for i in range(3)])
+        with self.assertRaises(CommandFailedError):
+            a.run_shell(['mkdir', 'd/new/.snap/t3'])
+
+    def test_snapshot_after_open_file_has_moved(self):
+        """
+        That a snapshot keeps the data of a file that a client has open, when
+        another client has moved the file or its directory there.  It makes a
+        difference if the directory has been a snaprealm before (with a quota
+        or a snapshot of its own), and if it comes from a directory without
+        snapshots.  The snapshots of the old directory need the data, too.
+        """
+        a, b = self.mount_a, self.mount_b
+        a.run_shell(['mkdir', '-p', 'p0/d', 'p0/e', 'p1/quota', 'p1/own', 'p2'])
+        files = ('p0/d/f', 'p0/f', 'p0/g', 'p0/h', 'p1/quota/f', 'p1/own/f',
+                 'p1/moved')
+        for f in files:
+            a.write_file(f, 'old')
+        a.run_shell(['sync'])
+        a.run_shell(['mkdir', 'p1/.snap/s0'])
+        a.run_shell(['mv', 'p1/moved', 'p0/moved'])
+        a.setfattr('p1/quota', 'ceph.quota.max_files', '100')
+        b.run_shell(['mkdir', 'p2/.snap/s0'])
+        a.run_shell(['mkdir', 'p1/own/.snap/s1'])
+        writer = a._run_python(dedent(f"""
+            import os, time
+            os.chdir("{a.hostfs_mntpt}")
+            fds = [os.open(f, os.O_RDWR) for f in {files[:6]}]
+            fds.append(os.open("p0/moved", os.O_RDWR))
+            # the MDS has not journaled the first one when it gets the second
+            os.rename("p0/e", "p2/e")
+            os.rename("p0/h", "p2/e/h")
+            os.mkdir("opened")
+            while not os.path.exists("write"):
+                time.sleep(0.2)
+            for fd in fds:
+                os.pwrite(fd, b"new", 0)
+                os.fsync(fd)
+            """))
+        a.background_procs.append(writer)
+        self.wait_until_true(lambda: 'opened' in b.ls(), timeout=30)
+
+        b.run_shell(['mv', 'p0/d', 'p2/d'])
+        b.run_shell(['mv', 'p0/f', 'p2/f'])
+        a.run_shell(['mv', 'p0/g', 'p2/g'])
+        b.run_shell(['mv', 'p0/moved', 'p2/moved'])
+        b.run_shell(['mv', 'p1/own', 'p2/own'])
+        b.run_shell(['mv', 'p1/quota', 'p2/quota'])
+        b.run_shell(['mkdir', 'p2/.snap/s'])
+        b.run_shell(['mkdir', 'write'])
+        self.wait_until_true(lambda: writer.finished, timeout=30)
+        writer.wait()
+        for f in ('d/f', 'e/h', 'f', 'g', 'moved', 'own/f', 'quota/f'):
+            self.assertEqual(b.read_file(f'p2/{f}').strip(), 'new', f)
+            self.assertEqual(b.read_file(f'p2/.snap/s/{f}').strip(), 'old', f)
+        for f in ('p1/.snap/s0/moved', 'p1/.snap/s0/own/f',
+                  'p1/.snap/s0/quota/f', 'p2/own/.snap/s1/f'):
+            self.assertEqual(b.read_file(f).strip(), 'old', f)
+
     def test_snapshot_after_mds_failure(self):
         """
         That a snapshot keeps the old version of a file that is removed, renamed

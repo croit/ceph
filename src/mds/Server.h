@@ -314,6 +314,7 @@ public:
    * this bypasses the asserts to make sure we're journaling the right
    * things on the right nodes */
   void _rename_apply(MDRequestRef& mdr, CDentry *srcdn, CDentry *destdn, CDentry *straydn);
+  void _rename_notify_moved_realm(CInode *in, CDentry *srcdn, CDentry *destdn);
 
   // slaving
   void handle_peer_rename_prep(MDRequestRef& mdr);

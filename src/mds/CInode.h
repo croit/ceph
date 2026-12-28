@@ -571,6 +571,8 @@ class CInode : public MDSCacheObject, public InodeStoreBase, public Counter<CIno
   bool is_projected_snaprealm_global() const;
 
   void record_snaprealm_past_parent(sr_t *new_snap, SnapRealm *newparent);
+  void record_snaprealm_parent_snaps(sr_t *new_snap, snapid_t seq);
+  void forget_snaps_before_dir(sr_t *new_snap);
   void record_snaprealm_parent_dentry(sr_t *new_snap, SnapRealm *newparent,
 				      CDentry *dn, bool primary_dn);
   void project_snaprealm_past_parent(SnapRealm *newparent);
@@ -917,6 +919,7 @@ class CInode : public MDSCacheObject, public InodeStoreBase, public Counter<CIno
   int get_caps_issued(int *ploner = 0, int *pother = 0, int *pxlocker = 0,
 		      int shift = 0, int mask = -1);
   bool is_any_caps_wanted() const;
+  bool is_written_by_others(client_t client) const;
   int get_caps_wanted(int *ploner = 0, int *pother = 0, int shift = 0, int mask = -1) const;
   bool issued_caps_need_gather(SimpleLock *lock);
 

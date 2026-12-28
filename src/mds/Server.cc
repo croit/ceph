@@ -6311,8 +6311,12 @@ void Server::handle_client_setvxattr(MDRequestRef& mdr, CInode *cur)
     auto pi = cur->project_inode(mdr, false, adjust_realm);
     pi.inode->quota = quota;
 
-    if (adjust_realm)
-      pi.snapnode->created = pi.snapnode->seq = cur->find_snaprealm()->get_newest_seq();
+    if (adjust_realm) {
+      pi.snapnode->created = cur->find_snaprealm()->get_newest_seq();
+      // see CInode::record_snaprealm_past_parent(): it has to get higher if we
+      // move, even if there is no newer snapshot until then
+      pi.snapnode->seq = 1;
+    }
 
     mdr->no_early_reply = true;
     pip = pi.inode.get();
@@ -6387,8 +6391,10 @@ void Server::handle_client_setvxattr(MDRequestRef& mdr, CInode *cur)
     }
 
     auto pi = cur->project_inode(mdr, false, true);
-    if (!srnode)
-      pi.snapnode->created = pi.snapnode->seq = realm->get_newest_seq();
+    if (!srnode) {
+      pi.snapnode->created = realm->get_newest_seq();
+      pi.snapnode->seq = 1;   // as for a quota
+    }
     if (val) {
       dout(20) << "marking subvolume for ino: " << cur->ino() << dendl;
       pi.snapnode->mark_subvolume();
@@ -8212,6 +8218,8 @@ void Server::handle_client_unlink(MDRequestRef& mdr)
       snapid_t follows = realm->get_newest_seq();
       if (in->snaprealm || follows + 1 > in->get_oldest_snap()) {
 	sr_t *new_srnode = in->prepare_new_srnode(follows);
+	if (in->is_dir())
+	  in->forget_snaps_before_dir(new_srnode);
 	in->record_snaprealm_past_parent(new_srnode, straydn->get_dir()->inode->find_snaprealm());
 	mdr->more()->desti_srnode = new_srnode;
       }
@@ -8837,6 +8845,18 @@ public:
 };
 
 
+// Has a rename of @in, or of a directory above it, not been journaled yet?
+static bool is_path_moving(CInode *in)
+{
+  while (CDentry *pdn = in->get_projected_parent_dn()) {
+    // a new directory has no parent until it is journaled
+    if (in->get_parent_dn() && in->get_parent_dn() != pdn)
+      return true;
+    in = pdn->get_dir()->get_inode();
+  }
+  return false;
+}
+
 /** handle_client_rename
  *
  * rename leader is the destdn auth.  this is because cached inodes
@@ -9074,6 +9094,18 @@ void Server::handle_client_rename(MDRequestRef& mdr)
   }
   */
 
+  // The same client can have moved one of these directories just before.  Until
+  // that is journaled, find_snaprealm() follows the old path.
+  if (!linkmerge &&
+      (is_path_moving(srcdir->inode) || is_path_moving(destdir->inode))) {
+    dout(10) << " a directory above is just being moved, waiting for the journal" << dendl;
+    mdlog->wait_for_safe(
+	new MDSInternalContextWrapper(mds,
+	  new C_MDS_RetryRequest(mdcache, mdr)));
+    mdlog->flush();
+    return;
+  }
+
   SnapRealm *dest_realm = nullptr;
   SnapRealm *src_realm = nullptr;
   if (!linkmerge) {
@@ -9145,6 +9177,8 @@ void Server::handle_client_rename(MDRequestRef& mdr)
 	snapid_t follows = dest_realm->get_newest_seq();
 	if (oldin->snaprealm || follows + 1 > oldin->get_oldest_snap()) {
 	  sr_t *new_srnode = oldin->prepare_new_srnode(follows);
+	  if (oldin->is_dir())
+	    oldin->forget_snaps_before_dir(new_srnode);
 	  oldin->record_snaprealm_past_parent(new_srnode, straydn->get_dir()->inode->find_snaprealm());
 	  mdr->more()->desti_srnode = new_srnode;
 	}
@@ -9157,11 +9191,23 @@ void Server::handle_client_rename(MDRequestRef& mdr)
 	mdr->more()->srci_srnode = new_srnode;
       } else if (srcdnl->is_primary()) {
 	snapid_t follows = src_realm->get_newest_seq();
+	// A directory can contain files that are older than itself.  And there
+	// can be snaprealms and files with caps below it.  They stay in
+	// src_realm if the directory does not get a snaprealm that they move to.
+	// Likewise a client that has a file open does not hear that it is in
+	// another one now, and does not use the new snapshots there.
 	if (src_realm != dest_realm &&
-	    (srci->snaprealm || follows + 1 > srci->get_oldest_snap())) {
+	    (srci->snaprealm || srci->is_dir() ||
+	     follows + 1 > srci->get_oldest_snap() ||
+	     srci->is_written_by_others(mdr->get_client()))) {
 	  sr_t *new_srnode = srci->prepare_new_srnode(follows);
 	  srci->record_snaprealm_past_parent(new_srnode, dest_realm);
 	  mdr->more()->srci_srnode = new_srnode;
+	} else if (src_realm != dest_realm) {
+	  // The client that moves the file can have it open, too, or in its
+	  // cache.  It gets the new snaprealm with the reply, but not with an
+	  // early one.
+	  mdr->no_early_reply = true;
 	}
       }
     }
@@ -9819,6 +9865,23 @@ void Server::_rename_prepare(MDRequestRef& mdr,
 }
 
 
+/*
+ * A directory or a file that had a snaprealm already has moved to another parent
+ * realm.  Tell the clients.  They would not use the snapshots of the new one for
+ * the files that they have open.
+ */
+void Server::_rename_notify_moved_realm(CInode *in, CDentry *srcdn, CDentry *destdn)
+{
+  if (!in || !in->snaprealm || in->snaprealm->srnode.is_parent_global())
+    return;
+  // Its parent was the global one, clients use more snapshots than necessary.
+  if (srcdn->get_dir()->inode->is_stray())
+    return;
+  if (srcdn->get_dir()->inode->find_snaprealm() !=
+      destdn->get_dir()->inode->find_snaprealm())
+    mdcache->do_realm_invalidate_and_update_notify(in, CEPH_SNAP_OP_UPDATE, true);
+}
+
 void Server::_rename_apply(MDRequestRef& mdr, CDentry *srcdn, CDentry *destdn, CDentry *straydn)
 {
   dout(10) << "_rename_apply " << *mdr << " " << *srcdn << " " << *destdn << dendl;
@@ -10009,6 +10072,8 @@ void Server::_rename_apply(MDRequestRef& mdr, CDentry *srcdn, CDentry *destdn, C
     mdcache->do_realm_invalidate_and_update_notify(oldin, CEPH_SNAP_OP_SPLIT, false);
   if (new_in_snaprealm)
     mdcache->do_realm_invalidate_and_update_notify(in, CEPH_SNAP_OP_SPLIT, true);
+  else if (!mdr->is_peer())
+    _rename_notify_moved_realm(in, srcdn, destdn);
 
   // removing a new dn?
   if (srcdn->is_auth())
@@ -10420,6 +10485,9 @@ void Server::_commit_peer_rename(MDRequestRef& mdr, int r,
       mdr->more()->rename_inode->clear_ambiguous_auth(finished);
       mdr->more()->is_ambiguous_auth = false;
     }
+
+    // not in _rename_apply(), it could have been rolled back
+    _rename_notify_moved_realm(in, srcdn, destdn);
 
     if (straydn && mdr->more()->peer_update_journaled) {
       CInode *strayin = straydn->get_projected_linkage()->get_inode();
@@ -11186,10 +11254,16 @@ void Server::handle_client_mksnap(MDRequestRef& mdr)
 
   // check if we can create any more snapshots
   // we don't allow any more if we are already at or beyond the limit
-  if (diri->snaprealm &&
-      diri->snaprealm->get_snaps().size() >= max_snaps_per_dir) {
-    respond_to_request(mdr, -CEPHFS_EMLINK);
-    return;
+  if (diri->snaprealm) {
+    // do not count those that are older than the directory, see
+    // CInode::prepare_new_srnode()
+    const auto& snaps = diri->snaprealm->get_snaps();
+    size_t num = std::distance(snaps.lower_bound(diri->get_oldest_snap()),
+			       snaps.end());
+    if (num >= max_snaps_per_dir) {
+      respond_to_request(mdr, -CEPHFS_EMLINK);
+      return;
+    }
   }
 
   // make sure name is unique
@@ -11252,6 +11326,7 @@ void Server::handle_client_mksnap(MDRequestRef& mdr)
 
   // project the snaprealm
   auto &newsnap = *pi.snapnode;
+  diri->record_snaprealm_parent_snaps(&newsnap, snapid);
   newsnap.created = snapid;
   auto em = newsnap.snaps.emplace(std::piecewise_construct, std::forward_as_tuple(snapid), std::forward_as_tuple(info));
   if (!em.second)
@@ -11400,6 +11475,7 @@ void Server::handle_client_rmsnap(MDRequestRef& mdr)
   
   // project the snaprealm
   auto &newnode = *pi.snapnode;
+  diri->record_snaprealm_parent_snaps(&newnode, seq);
   newnode.snaps.erase(snapid);
   newnode.seq = seq;
   newnode.last_destroyed = seq;
