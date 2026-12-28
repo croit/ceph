@@ -23,6 +23,7 @@
 #include <sys/types.h>
 #include <sys/stat.h>
 #include <string>
+#include <map>
 #include <vector>
 #include <algorithm>
 #include <limits.h>
@@ -788,6 +789,8 @@ TEST(LibCephFS, SnapDiffLib2)
   vector<pair<string, uint64_t>> snap1_3_diff_expected;
   snap1_3_diff_expected.emplace_back("fileA", snapid3);
   snap1_3_diff_expected.emplace_back("fileB", snapid3);
+  // another file with the same name
+  snap1_3_diff_expected.emplace_back("fileC", snapid1);
   snap1_3_diff_expected.emplace_back("fileC", snapid3);
   snap1_3_diff_expected.emplace_back("fileD", snapid3);
   snap1_3_diff_expected.emplace_back("fileE", snapid3);
@@ -1429,8 +1432,8 @@ TEST(LibCephFS, SnapDiffCases1_3)
     expected.emplace_back("e", snapid1);  // file 'e' is removed in snap3
     expected.emplace_back("f", snapid1);  // file 'f' is removed in snap3
     expected.emplace_back("ff", snapid1); // file 'ff' is removed in snap3
-    expected.emplace_back("g", snapid3);  // file 'g' removed in snap2 and
-                                          // re-appeared in snap3
+    expected.emplace_back("g", snapid1);  // file 'g' removed in snap2 and
+    expected.emplace_back("g", snapid3);  // re-appeared in snap3
     expected.emplace_back("S", snapid3);  // folder 'S' is present in snap3 hence reported
     expected.emplace_back("T", snapid3);  // folder 'T' is present in snap3 hence reported
     expected.emplace_back("C", snapid1);  // folder 'C' is removed in snap2
@@ -1681,4 +1684,213 @@ TEST(LibCephFS, HugeSnapDiffLargeDelta)
   ASSERT_EQ(0, test_mount.purge_dir(""));
   ASSERT_EQ(0, test_mount.rmsnap("snap1"));
   ASSERT_EQ(0, test_mount.rmsnap("snap2"));
+}
+
+/*
+ * A second client that writes files in the directory of a TestMount, and that
+ * keeps its changes until the MDS asks for them.
+ */
+class Writer {
+  ceph_mount_info* cmount = nullptr;
+  TestMount& test;
+  std::map<string, int> fds;
+
+public:
+  explicit Writer(TestMount& t) : test(t) {
+    ceph_assert(0 == ceph_create(&cmount, NULL));
+    ceph_conf_read_file(cmount, NULL);
+    ceph_conf_parse_env(cmount, NULL);
+    ceph_assert(0 == ceph_conf_set(cmount, "client_oc_max_dirty_age", "600"));
+    ceph_assert(0 == ceph_conf_set(cmount, "client_caps_release_delay", "600"));
+    ceph_assert(0 == ceph_mount(cmount, NULL));
+  }
+  ~Writer() {
+    for (auto& [name, fd] : fds) {
+      ceph_close(cmount, fd);
+    }
+    ceph_shutdown(cmount);
+  }
+
+  // The file stays open.
+  void write(const char* relpath, const string& data) {
+    if (!fds.count(relpath)) {
+      int fd = ceph_open(cmount, test.make_file_path(relpath).c_str(),
+			 O_WRONLY | O_CREAT, 0644);
+      ceph_assert(fd >= 0);
+      fds[relpath] = fd;
+    }
+    ceph_assert((int)data.size() ==
+		ceph_write(cmount, fds[relpath], data.data(), data.size(), 0));
+  }
+  void sync(const char* relpath) {
+    ceph_assert(0 == ceph_fsync(cmount, fds[relpath], 0));
+  }
+  void chmod(const char* relpath, mode_t mode) {
+    ceph_assert(0 == ceph_fchmod(cmount, fds[relpath], mode));
+  }
+};
+
+static vector<string> get_snap_diff(TestMount& test, const char* snap1,
+				    const char* snap2)
+{
+  vector<string> names;
+  EXPECT_EQ(0, test.for_each_readdir_snapdiff("", snap1, snap2,
+    [&](const dirent* dire, uint64_t snapid) {
+      names.push_back(dire->d_name);
+      return true;
+    }));
+  std::sort(names.begin(), names.end());
+  return names;
+}
+
+/*
+ * What a client has changed before a snapshot belongs to the difference, also
+ * if the MDS does not know it yet.  And whoever trusts the attributes that come
+ * with the directory must get the right ones.
+ */
+TEST(LibCephFS, SnapDiffUnflushedChanges)
+{
+  TestMount test("snapdiff_unflushed");
+  Writer writer(test);
+
+  for (auto f : {"changed", "changed_twice", "mode", "same"}) {
+    writer.write(f, "0123456789");
+    writer.sync(f);
+  }
+  ASSERT_EQ(0, test.mksnap("snap1"));
+
+  // same size: the size alone must not be what gives it away
+  writer.write("changed", "9876543210");
+  writer.write("changed_twice", "9876543210");
+  writer.chmod("mode", 0600);
+  writer.write("new", "0123456789abcdef");
+  ASSERT_EQ(0, test.mksnap("snap2"));
+  auto diff = get_snap_diff(test, "snap1", "snap2");
+  ASSERT_EQ((vector<string>{"changed", "changed_twice", "mode", "new"}), diff);
+
+  writer.write("changed_twice", "0123456789abcdef01234567890");
+  ASSERT_EQ(0, test.mksnap("snap3"));
+  diff = get_snap_diff(test, "snap2", "snap3");
+  ASSERT_EQ((vector<string>{"changed_twice"}), diff);
+
+  // a listing alone, by a client that does not ask again
+  writer.write("new2", "0123456789abcdef0123");
+  ASSERT_EQ(0, test.mksnap("snap4"));
+  std::map<string, uint64_t> sizes;
+  struct ceph_mount_info *cmount = test.get_cmount();
+  struct ceph_dir_result *dirp;
+  ASSERT_EQ(0, ceph_opendir(cmount, test.make_file_path(
+	      test.make_snap_path("snap4").c_str()).c_str(), &dirp));
+  struct dirent de;
+  struct ceph_statx stx;
+  while (ceph_readdirplus_r(cmount, dirp, &de, &stx, CEPH_STATX_SIZE,
+			    AT_STATX_DONT_SYNC | AT_SYMLINK_NOFOLLOW, NULL) > 0) {
+    if (de.d_name[0] != '.')
+      sizes[de.d_name] = stx.stx_size;
+  }
+  ASSERT_EQ(0, ceph_closedir(cmount, dirp));
+  ASSERT_EQ((std::map<string, uint64_t>{{"changed", 10}, {"changed_twice", 27},
+      {"mode", 10}, {"new", 16}, {"new2", 20}, {"same", 10}}), sizes);
+
+  for (auto s : {"snap1", "snap2", "snap3", "snap4"}) {
+    ASSERT_EQ(0, test.rmsnap(s));
+  }
+}
+
+/*
+ * A client that has files open for writing gets its caps back as soon as it has
+ * flushed.  The difference must not wait until it has none.
+ */
+TEST(LibCephFS, SnapDiffOpenForWriting)
+{
+  TestMount test("snapdiff_open");
+  Writer writer(test);
+
+  for (int i = 0; i < 50; i++) {
+    auto name = "f" + stringify(i);
+    writer.write(name.c_str(), "0123456789");
+    writer.sync(name.c_str());
+  }
+  ASSERT_EQ(0, test.mksnap("snap1"));
+  ASSERT_EQ(0, test.mksnap("snap2"));
+  auto start = time(nullptr);
+  ASSERT_EQ(vector<string>{}, get_snap_diff(test, "snap1", "snap2"));
+  writer.write("f7", "9876543210");
+  writer.write("f33", "9876543210");
+  ASSERT_EQ(0, test.mksnap("snap3"));
+  ASSERT_EQ((vector<string>{"f33", "f7"}), get_snap_diff(test, "snap2", "snap3"));
+  ASSERT_LT(time(nullptr) - start, 20);
+
+  for (auto s : {"snap1", "snap2", "snap3"}) {
+    ASSERT_EQ(0, test.rmsnap(s));
+  }
+}
+
+/*
+ * The dentries of a file with hard links do not change when the file does.
+ */
+TEST(LibCephFS, SnapDiffHardLinks)
+{
+  TestMount test("snapdiff_links");
+  struct ceph_mount_info *cmount = test.get_cmount();
+  auto path = [&](const char* f) { return test.make_file_path(f); };
+
+  for (auto f : {"a", "b"}) {
+    ASSERT_LE(0, test.write_full(f, "0123456789"));
+    ASSERT_EQ(0, ceph_link(cmount, path(f).c_str(),
+			   path((string(f) + "_link").c_str()).c_str()));
+  }
+  ASSERT_LE(0, test.write_full("c", "0123456789"));
+  ASSERT_EQ(0, test.mksnap("snap1"));
+  sleep(1);
+  ASSERT_LE(0, test.write_full("a_link", "9876543210"));
+  ASSERT_EQ(0, test.mksnap("snap2"));
+  ASSERT_EQ((vector<string>{"a", "a_link"}), get_snap_diff(test, "snap1", "snap2"));
+
+  // a link more or less is no change of the other names
+  ASSERT_EQ(0, ceph_link(cmount, path("c").c_str(), path("c_link").c_str()));
+  ASSERT_EQ(0, test.unlink("a_link"));
+  ASSERT_EQ(0, test.mksnap("snap3"));
+  ASSERT_EQ((vector<string>{"a_link", "c_link"}), get_snap_diff(test, "snap2", "snap3"));
+
+  sleep(1);
+  ASSERT_LE(0, test.write_full("c", "9876543210"));
+  ASSERT_EQ(0, test.mksnap("snap4"));
+  ASSERT_EQ((vector<string>{"c", "c_link"}), get_snap_diff(test, "snap3", "snap4"));
+  ASSERT_EQ((vector<string>{"a", "a_link", "c", "c_link"}),
+	    get_snap_diff(test, "snap1", "snap4"));
+
+  for (auto s : {"snap1", "snap2", "snap3", "snap4"}) {
+    ASSERT_EQ(0, test.rmsnap(s));
+  }
+}
+
+/*
+ * More can change than the contents.
+ */
+TEST(LibCephFS, SnapDiffAttributes)
+{
+  TestMount test("snapdiff_attr");
+  struct ceph_mount_info *cmount = test.get_cmount();
+  auto path = [&](const char* f) { return test.make_file_path(f); };
+
+  for (auto f : {"chmod", "chown", "size", "time", "same"}) {
+    ASSERT_LE(0, test.write_full(f, "0123456789"));
+  }
+  ASSERT_EQ(0, test.mksnap("snap1"));
+  ASSERT_EQ(0, ceph_chmod(cmount, path("chmod").c_str(), 0600));
+  ASSERT_EQ(0, ceph_chown(cmount, path("chown").c_str(), 1, 1));
+  struct ceph_statx stx;
+  ASSERT_EQ(0, ceph_statx(cmount, path("size").c_str(), &stx, CEPH_STATX_MTIME, 0));
+  ASSERT_EQ(0, ceph_truncate(cmount, path("size").c_str(), 5));
+  ASSERT_EQ(0, ceph_setattrx(cmount, path("size").c_str(), &stx, CEPH_SETATTR_MTIME, 0));
+  stx.stx_mtime.tv_sec -= 3600;
+  ASSERT_EQ(0, ceph_setattrx(cmount, path("time").c_str(), &stx, CEPH_SETATTR_MTIME, 0));
+  ASSERT_EQ(0, test.mksnap("snap2"));
+  ASSERT_EQ((vector<string>{"chmod", "chown", "size", "time"}),
+	    get_snap_diff(test, "snap1", "snap2"));
+
+  for (auto s : {"snap1", "snap2"}) {
+    ASSERT_EQ(0, test.rmsnap(s));
+  }
 }
