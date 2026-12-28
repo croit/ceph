@@ -5133,6 +5133,15 @@ void Server::handle_client_readdir(MDRequestRef& mdr)
     }
     ceph_assert(in);
 
+    if (snapid != CEPH_NOSNAP && !is_snapflushed(mdr, in)) {
+      // already issued caps and leases, reply immediately.
+      bool can_wait = dnbl.length() == 0;
+      wait_for_snapflush(mdr, dir, dn, in, snapid, snapid, can_wait);
+      if (can_wait)
+	return;
+      break;
+    }
+
     if ((int)(dnbl.length() + dn->get_name().length() + sizeof(__u32) + sizeof(LeaseStat)) > bytes_left) {
       dout(10) << " ran out of room, stopping at " << dnbl.length() << " < " << bytes_left << dendl;
       break;
@@ -11831,6 +11840,78 @@ void Server::_readdir_diff(
     dirbl, dnbl);
 }
 
+/*
+ * The entries of a directory in a snapshot come with the attributes of the
+ * files.  A client that does not get the caps for them should know that they
+ * may be old, but not every client asks again.  libcephfs never does it with
+ * AT_STATX_DONT_SYNC, or in ceph_ll_getattr() for a snapshot.
+ *
+ * So do not send them before clients have flushed what they have changed in the
+ * file before the snapshot.
+ */
+bool Server::is_snapflushed(MDRequestRef& mdr, CInode *in)
+{
+  // The attributes of an inode that is not auth are not valid for a snapshot
+  // anyway, see CInode::encode_inodestat().
+  return in->is_dir() || !in->is_auth() ||
+	 in->state_test(CInode::STATE_PURGING) ||
+	 mds->locker->is_snapflushed(in) ||
+	 mdr->snapflushed.count(in->vino());
+}
+
+/*
+ * Ask clients to flush what they have changed in the file before the snapshots
+ * first..last, and in the files that follow in the dirfrag.  One after the other
+ * would take long if there are many.
+ *
+ * If can_wait, retry the request when they have done it.  If not, the caller
+ * replies with the entries before this file.  The client will ask for the rest.
+ */
+void Server::wait_for_snapflush(MDRequestRef& mdr, CDir *dir, CDentry *dn,
+				CInode *in, snapid_t first, snapid_t last,
+				bool can_wait)
+{
+  const unsigned max_files = 1024, max_look = 16384;
+  std::vector<CInode*> files = {in};
+  client_t client = mdr->get_client();
+  unsigned looked = 0;
+  for (auto it = dir->upper_bound(dn->key());
+       it != dir->end() && files.size() < max_files && looked < max_look;
+       ++it, ++looked) {
+    CDentry *next = it->second;
+    if (next->state_test(CDentry::STATE_PURGING) ||
+	next->last < first || next->first > last ||
+	(next->first > first && next->last < last))
+      continue;
+    auto dnl = next->use_projected(client, mdr) ? next->get_projected_linkage() :
+						  next->get_linkage();
+    CInode *next_in = dnl->get_inode();
+    if (next_in && !is_snapflushed(mdr, next_in))
+      files.push_back(next_in);
+  }
+  dout(10) << __func__ << " " << *in << " and " << (files.size() - 1)
+	   << " more in " << *dir << (can_wait ? "" : ", not waiting") << dendl;
+
+  MDSGatherBuilder gather(g_ceph_context);
+  for (auto& f : files) {
+    if (mds->locker->gather_snapflush(f, can_wait ? &gather : nullptr))
+      mdr->snapflushed.insert(f->vino());
+  }
+  if (!can_wait)
+    return;
+
+  mdr->mark_event("waiting for clients to flush for a snapshot");
+  mds->locker->drop_locks(mdr.get());
+  mdr->drop_local_auth_pins();
+  auto fin = new C_MDS_RetryRequest(mdcache, mdr);
+  if (gather.has_subs()) {
+    gather.set_finisher(fin);
+    gather.activate();
+  } else {
+    mds->queue_waiter(fin);
+  }
+}
+
 bool Server::build_snap_diff(
   MDRequestRef& mdr,
   CDir* dir,
@@ -11964,6 +12045,24 @@ bool Server::build_snap_diff(
       }
     }
     ceph_assert(in);
+
+    // Do we know the file as it is in the snapshots?
+    if (dn->last >= snapid) {
+      SnapdiffEntryInfo unflushed;
+      if (before.dn && before.dn->get_name() == dn->get_name() &&
+          !is_snapflushed(mdr, before.in)) {
+        unflushed = before;
+      } else if (!is_snapflushed(mdr, in)) {
+        unflushed = {dn, in};
+      }
+      if (unflushed.dn) {
+        // already issued caps and leases, reply immediately.
+        *retry = dnbl.length() == 0;
+        wait_for_snapflush(mdr, dir, unflushed.dn, unflushed.in, snapid_prev,
+                           snapid, *retry);
+        return false;
+      }
+    }
 
     utime_t mtime = in->get_inode()->mtime;
     SnapdiffEntryInfo current{dn, in, true, mtime};

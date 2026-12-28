@@ -511,6 +511,9 @@ private:
     unsigned req_flags,
     bufferlist& dirbl);
   bool rdlock_primary_snaps(MDRequestRef& mdr, CInode *in);
+  bool is_snapflushed(MDRequestRef& mdr, CInode *in);
+  void wait_for_snapflush(MDRequestRef& mdr, CDir *dir, CDentry *dn, CInode *in,
+			  snapid_t first, snapid_t last, bool can_wait);
   struct SnapdiffEntryInfo {
     CDentry* dn = nullptr;
     CInode* in = nullptr;

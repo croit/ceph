@@ -3318,6 +3318,81 @@ SimpleLock *Locker::kick_snapflush(CInode *in)
   return unstable;
 }
 
+/*
+ * Do we know everything that clients have changed in this file before the
+ * snapshots that exist so far?
+ */
+bool Locker::is_snapflushed(CInode *in) const
+{
+  if (!in->is_head())
+    return in->client_snap_caps.empty();
+  // In SYNC no client has caps to write, or to change the times or the mode.
+  // And nothing that was changed with them is still being journaled.
+  return in->filelock.get_state() == LOCK_SYNC &&
+	 in->authlock.get_state() == LOCK_SYNC;
+}
+
+/*
+ * Ask the clients for it, and add what we have to wait for to the gather, if
+ * there is one.
+ *
+ * Returns true if is_snapflushed() is true then, or was true for a moment.  A
+ * client that has the file open for writing can get its caps back at once.  But
+ * what it changes from then on is not part of these snapshots.
+ */
+bool Locker::gather_snapflush(CInode *in, MDSGatherBuilder *gather)
+{
+  if (!in->can_auth_pin()) {
+    // A lock that has to gather needs an auth pin.
+    if (gather)
+      in->add_waiter(CInode::WAIT_UNFREEZE, gather->new_sub());
+    return false;
+  }
+
+  auto wait_for = [&](SimpleLock *lock) {
+    if (gather) {
+      lock->add_waiter(SimpleLock::WAIT_STABLE, gather->new_sub());
+      nudge_log(lock);
+    }
+  };
+
+  if (!in->is_head()) {
+    if (SimpleLock *hlock = kick_snapflush(in); hlock) {
+      wait_for(hlock);
+      return false;
+    }
+    for (int i = 0; i < num_cinode_locks; i++) {
+      SimpleLock *lock = in->get_lock(cinode_lock_info[i].lock);
+      if (lock->get_state() == LOCK_SNAP_SYNC) {
+	// all of them get released together
+	wait_for(lock);
+	break;
+      }
+    }
+    return true;
+  }
+
+  bool done = true;
+  for (int type : {CEPH_LOCK_IFILE, CEPH_LOCK_IAUTH}) {
+    SimpleLock *lock = in->get_lock(type);
+    if (lock->get_state() == LOCK_SYNC)
+      continue;
+    _rdlock_kick(lock, true);   // ** as_anon, we want SYNC, not XSYN **
+    if (lock->get_state() == LOCK_SYNC)
+      continue;
+    if (lock->is_stable()) {
+      // Somebody who had waited for it has moved it on.  Nothing would wake us
+      // up, so let the caller try again.
+      done = false;
+      continue;
+    }
+    if (lock->get_next_state() != LOCK_SYNC)
+      done = false;
+    wait_for(lock);
+  }
+  return done;
+}
+
 void Locker::snapflush_nudge(CInode *in)
 {
   ceph_assert(in->last != CEPH_NOSNAP);

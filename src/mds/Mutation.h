@@ -427,6 +427,10 @@ struct MDRequestImpl : public MutationImpl {
   snapid_t snapid = CEPH_NOSNAP;
   snapid_t snapid_diff_other = CEPH_NOSNAP;
 
+  // files for which clients have flushed since the request came, see
+  // Server::wait_for_snapflush()
+  std::set<vinodeno_t> snapflushed;
+
   CInode *tracei = nullptr;
   CDentry *tracedn = nullptr;
 
