@@ -9722,6 +9722,8 @@ void Server::_rename_prepare(MDRequestRef& mdr,
     mdcache->journal_cow_dentry(mdr.get(), metablob, destdn, CEPH_NOSNAP, 0, destdnl);
   if (srcdn->is_auth())
     mdcache->journal_cow_dentry(mdr.get(), metablob, srcdn, CEPH_NOSNAP, 0, srcdnl);
+  else if (destdn->is_auth() && srcdnl->is_primary())
+    mdcache->cow_imported_inode(srci);
 
   // add it all to the metablob
   // target inode

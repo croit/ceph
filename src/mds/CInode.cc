@@ -2317,6 +2317,10 @@ void CInode::decode_lock_state(int type, const bufferlist& bl)
   decode(newfirst, p);
   if (!is_auth() && newfirst != first) {
     dout(10) << __func__ << " first " << first << " -> " << newfirst << dendl;
+    // The auth may have kept the inode as it was for a snapshot.  We need to
+    // know that if we rename it, see get_oldest_snap().
+    if (first < newfirst && first < oldest_snap)
+      oldest_snap = first;
     first = newfirst;
   }
   if (!is_base()) {

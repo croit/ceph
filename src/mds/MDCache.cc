@@ -1796,6 +1796,21 @@ void MDCache::journal_cow_dentry(MutationImpl *mut, EMetaBlob *metablob,
   }
 }
 
+/*
+ * We get @in for a rename.  The rank that had it has kept it for the snapshots
+ * that it knew.  Nobody can take one of the directories that we move it from and
+ * to, but if @in has more links, there can be a new one of those by now.
+ */
+void MDCache::cow_imported_inode(CInode *in)
+{
+  if (!in->is_multiversion())
+    return;
+  const snapid_t follows = get_global_snaprealm()->get_newest_seq();
+  if (follows >= in->first &&
+      in->find_snaprealm()->has_snaps_in_range(in->first, follows))
+    in->cow_old_inode(follows, false);
+}
+
 void MDCache::journal_dirty_inode(MutationImpl *mut, EMetaBlob *metablob, CInode *in, snapid_t follows)
 {
   if (in->is_base()) {

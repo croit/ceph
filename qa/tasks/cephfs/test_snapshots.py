@@ -1629,6 +1629,70 @@ class TestSnapFlush(CephFSTestCase):
         self.assertEqual(self.mount_b.read_file('p1/d1/.snap/s1/f').strip(),
                          'old')
 
+    def test_multimds_move_out_of_snapshot(self):
+        """
+        That a snapshot keeps the data of a file that is moved to a directory
+        of another rank, where the snapshot does not apply
+        """
+        self.fs.set_max_mds(2)
+        status = self.fs.wait_for_daemons()
+
+        self.mount_a.run_shell(['mkdir', '-p', 'p0/d0', 'p1/d1'])
+        self.mount_a.setfattr('p0', 'ceph.dir.pin', '0')
+        self.mount_a.setfattr('p1', 'ceph.dir.pin', '1')
+        self._wait_subtrees([('/p1', 1)], status=status, rank=1)
+
+        # Rank 0 does the rename.  Rank 1 gets back the caps of the writer for
+        # that, and keeps the inode as it was for the snapshot.  (The kernel
+        # client gives them back late enough to show the problem.)
+        files = [f'f{i}' for i in range(4)]
+        for f in files:
+            self.mount_a.write_file(f'p1/d1/{f}', 'old')
+            self.mount_a.run_shell(['sync'])
+            self.mount_b.run_shell(['mkdir', f'p1/d1/.snap/{f}'])
+            self.mount_b.run_shell(['mv', f'p1/d1/{f}', f'p0/d0/{f}'])
+            self.mount_a.run_shell(['dd', 'if=/dev/zero', f'of=p0/d0/{f}',
+                                    'bs=3', 'count=1', 'conv=notrunc,fsync'])
+        got = [self.mount_b.read_file(f'p1/d1/.snap/{f}/{f}') for f in files]
+        self.assertEqual(got, ['old'] * 4)
+
+    def test_multimds_move_hard_link_while_snapshot_is_created(self):
+        """
+        That a snapshot has the old state of a file that moves to another rank
+        when the snapshot is taken in the directory of another link
+        """
+        self.fs.set_max_mds(2)
+        status = self.fs.wait_for_daemons()
+
+        self.mount_a.run_shell(['mkdir', '-p', 'p0/d0', 'p0/links', 'p1/d1'])
+        self.mount_a.setfattr('p0', 'ceph.dir.pin', '0')
+        self.mount_a.setfattr('p1', 'ceph.dir.pin', '1')
+        self._wait_subtrees([('/p1', 1)], status=status, rank=1)
+        self.mount_a.write_file('p1/d1/f', 'old')
+        self.mount_a.run_shell(['ln', 'p1/d1/f', 'p0/links/g'])
+        self.mount_a.run_shell(['sync'])
+
+        # rank 1 hands over the file, but rank 0 does not hear of that yet
+        self.fs.rank_asok(['config', 'set', 'mds_log_pause', 'true'], rank=1,
+                          status=status)
+        try:
+            move = self.mount_a.run_shell(['mv', 'p1/d1/f', 'p0/d0/f'],
+                                          wait=False)
+            time.sleep(3)
+            self.mount_b.run_shell(['timeout', '60', 'mkdir',
+                                    'p0/links/.snap/s'])
+        finally:
+            self.fs.rank_asok(['config', 'set', 'mds_log_pause', 'false'],
+                              rank=1, status=status)
+        move.wait()
+        self.mount_a.run_shell(['truncate', '-s', '1', 'p0/d0/f'])
+
+        self.mount_a.umount_wait()
+        self.mount_a.mount_wait()
+        self.assertEqual(self.mount_a.read_file('p0/links/.snap/s/g').strip(),
+                         'old')
+        self.assertEqual(self.mount_a.read_file('p0/links/g').strip(), 'o')
+
     def test_multimds_rm_hard_links_while_snapshot_is_created(self):
         """
         That a rank with a replica of a file does not crash when several links
