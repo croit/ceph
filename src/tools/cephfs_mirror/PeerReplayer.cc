@@ -840,15 +840,21 @@ int PeerReplayer::build_snap_map(const std::string &dir_root,
   }
 
   std::set<std::string> snaps;
-  auto entry = ceph_readdir(mnt, dirp);
-  while (entry != NULL) {
-    auto d_name = std::string(entry->d_name);
+  struct dirent entry;
+  while ((r = ceph_readdir_r(mnt, dirp, &entry)) > 0) {
+    auto d_name = std::string(entry.d_name);
     dout(20) << ": entry=" << d_name << dendl;
     if (d_name != "." && d_name != ".." && d_name.rfind("_", 0) != 0) {
       snaps.emplace(d_name);
     }
-
-    entry = ceph_readdir(mnt, dirp);
+  }
+  if (r < 0) {
+    // Do not go on with a part of them, or with none: snapshots that are missing
+    // in the local list get deleted on the remote side.
+    derr << ": failed to read " << lr_str << " snap directory=" << snap_dir
+         << ": " << cpp_strerror(r) << dendl;
+    ceph_closedir(mnt, dirp);
+    return r;
   }
 
   int rv = 0;
