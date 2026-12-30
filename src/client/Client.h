@@ -1412,6 +1412,8 @@ private:
               int mask, InodeRef *target, const UserPerm& perm, bool is_rename=false);
 
   int _link(Inode *diri_from, const char* path_from, Inode* diri_to, const char* path_to, const UserPerm& perm, std::string alternate_name);
+  bool _skip_lookup(Inode *dir, const char *name, const UserPerm& perms,
+		    bool create, walk_dentry_result *wdr);
   int _unlink(Inode *dir, const char *name, const UserPerm& perm);
   int _rename(Inode *olddir, const char *oname, Inode *ndir, const char *nname, const UserPerm& perm, std::string alternate_name);
   int _mkdir(Inode *dir, const char *name, mode_t mode, const UserPerm& perm,
@@ -1653,6 +1655,7 @@ private:
   ceph::coarse_mono_time last_auto_reconnect;
   std::chrono::seconds caps_release_delay, mount_timeout;
   bool enable_readdir_cache = true;
+  bool avoid_redundant_lookups = false;
   // trace generation
   std::ofstream traceout;
 

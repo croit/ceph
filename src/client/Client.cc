@@ -407,6 +407,8 @@ Client::Client(Messenger *m, MonClient *mc, Objecter *objecter_)
         cct->_conf.get_val<bool>("client_enable_readdir_cache");
   ldout(cct, 0) << __func__ << ": enable_readdir_cache=" << enable_readdir_cache
                 << dendl;
+  avoid_redundant_lookups =
+        cct->_conf.get_val<bool>("client_avoid_redundant_lookups");
 
   if (cct->_conf->client_acl_type == "posix_acl")
     acl_type = POSIX_ACL;
@@ -14207,7 +14209,9 @@ int Client::_mkdir(Inode *dir, const char *name, mode_t mode, const UserPerm& pe
 		<< ", gid " << perm.gid() << ")" << dendl;
 
   walk_dentry_result wdr;
-  if (int rc = path_walk(dir, filepath(name), &wdr, perm, {.require_target = false}); rc < 0) {
+  if (_skip_lookup(dir, name, perm, true, &wdr)) {
+    // the MDS does it
+  } else if (int rc = path_walk(dir, filepath(name), &wdr, perm, {.require_target = false}); rc < 0) {
     return rc;
   } else if (rc == 0 && wdr.target) {
     return -EEXIST;
@@ -14343,7 +14347,9 @@ int Client::_symlink(Inode *dir, const char *name, const char *target,
 		<< dendl;
 
   walk_dentry_result wdr;
-  if (int rc = path_walk(dir, filepath(name), &wdr, perms, {.require_target = false}); rc < 0) {
+  if (_skip_lookup(dir, name, perms, true, &wdr)) {
+    // the MDS does it
+  } else if (int rc = path_walk(dir, filepath(name), &wdr, perms, {.require_target = false}); rc < 0) {
     return rc;
   } else if (rc == 0 && wdr.target) {
     return -EEXIST;
@@ -14445,6 +14451,53 @@ int Client::ll_symlinkx(Inode *parent, const char *name, const char *value,
   return r;
 }
 
+/*
+ * Like path_walk() for a name in @dir that gets created or removed, but without
+ * asking the MDS: it looks up the name anyway, creates or opens the file, or
+ * removes whatever has the name now.  Returns false if the normal way is better,
+ * e.g. because the cache has the answer.  Only for root, the permission checks need
+ * the attributes of the file.
+ */
+bool Client::_skip_lookup(Inode *dir, const char *name, const UserPerm& perms,
+			  bool create, walk_dentry_result *wdr)
+{
+  std::string_view dname(name);
+  if (!avoid_redundant_lookups || perms.uid() != 0 || !dir->is_dir() ||
+      dir->snapid != CEPH_NOSNAP || dname.empty() || dname.size() > NAME_MAX ||
+      dname == "." || dname == ".." || dname == cct->_conf->client_snapdir ||
+      dname.find('/') != dname.npos) {
+    return false;
+  }
+  Dentry *dn = nullptr;
+  if (dir->dir) {
+    auto it = dir->dir->dentries.find(name);
+    if (it != dir->dir->dentries.end())
+      dn = it->second;
+  }
+  if (dn && dn->is_renaming)
+    return false;
+  if (create) {
+    bool known = dir->caps_issued_mask(CEPH_CAP_FILE_SHARED, true) &&
+      (dn ? dn->cap_shared_gen == dir->shared_gen :
+       (dir->flags & I_COMPLETE));
+    if (known || (dn && _dentry_valid(dn)))
+      return false;
+    // the file may exist, then the quota does not matter
+    if (is_quota_files_exceeded(dir, perms))
+      return false;
+  } else {
+    // the request also gives back caps of the inode
+    if (!dn || !dn->inode)
+      return false;
+    wdr->target = dn->inode;
+  }
+  wdr->diri = dir;
+  wdr->dname = dname;
+  wdr->dn = get_or_create(dir, name);
+  ldout(cct, 10) << __func__ << " " << *wdr << dendl;
+  return true;
+}
+
 int Client::_unlink(Inode *dir, const char *name, const UserPerm& perm)
 {
   ldout(cct, 8) << "_unlink(" << dir->ino << " " << name
@@ -14452,7 +14505,9 @@ int Client::_unlink(Inode *dir, const char *name, const UserPerm& perm)
 		<< ")" << dendl;
 
   walk_dentry_result wdr;
-  if (int rc = path_walk(dir, filepath(name), &wdr, perm, {.followsym = false}); rc < 0) {
+  if (_skip_lookup(dir, name, perm, false, &wdr)) {
+    // the MDS does it
+  } else if (int rc = path_walk(dir, filepath(name), &wdr, perm, {.followsym = false}); rc < 0) {
     return rc;
   }
 
@@ -14510,7 +14565,9 @@ int Client::_rmdir(Inode *dir, const char *name, const UserPerm& perms, bool che
 		<< perms.uid() << " gid " << perms.gid() << ")" << dendl;
 
   walk_dentry_result wdr;
-  if (int rc = path_walk(dir, filepath(name), &wdr, perms, {.followsym = false}); rc < 0) {
+  if (_skip_lookup(dir, name, perms, false, &wdr)) {
+    // the MDS does it
+  } else if (int rc = path_walk(dir, filepath(name), &wdr, perms, {.followsym = false}); rc < 0) {
     return rc;
   }
 
@@ -14993,7 +15050,10 @@ int Client::_ll_create(Inode *parent, const char *name, mode_t mode,
 
   bool created = false;
   walk_dentry_result wdr;
-  int r = path_walk(parent, filepath(name), &wdr, perms, {.followsym = false, .mask = (unsigned)caps, .require_target = false});
+  int r = 0;
+  if (!(flags & O_CREAT) || !_skip_lookup(parent, name, perms, true, &wdr)) {
+    r = path_walk(parent, filepath(name), &wdr, perms, {.followsym = false, .mask = (unsigned)caps, .require_target = false});
+  }
   if (r < 0) {
     goto out;
   } else if (wdr.target && (flags & O_CREAT) && (flags & O_EXCL)) {
