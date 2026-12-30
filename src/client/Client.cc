@@ -8195,7 +8195,10 @@ int Client::_do_setattr(Inode *in, struct ceph_statx *stx, int mask,
       in->mark_caps_dirty(CEPH_CAP_AUTH_EXCL);
       mask &= ~CEPH_SETATTR_MODE;
     } else if (!in->caps_issued_mask(CEPH_CAP_AUTH_SHARED) ||
-               in->mode != stx->stx_mode) {
+               in->mode != stx->stx_mode ||
+               (mask & (CEPH_SETATTR_UID | CEPH_SETATTR_GID))) {
+      // Also if it stays the same: the MDS clears suid and sgid if it only gets a
+      // new owner.
       args.setattr.mode = stx->stx_mode;
       inode_drop |= CEPH_CAP_AUTH_SHARED;
     } else {
