@@ -1975,3 +1975,117 @@ class TestSnapFlush(CephFSTestCase):
         for i, (snapdir, gone, stays) in enumerate(cases):
             for snap in ('s1', 's2', 's3'):
                 a.run_shell(['rmdir', f't{i}/{snapdir}/.snap/{snap}'])
+
+
+class TestDeletedNamesInSnapshot(CephFSTestCase):
+    """
+    Files and directories that a snapshot has, and that were deleted since.  If
+    somebody looks for such a name in the live directory, the MDS remembers that
+    it does not exist.  This must not hide the entry of the snapshot, which the
+    MDS may have dropped from its cache.
+    """
+    MDSS_REQUIRED = 1
+    CLIENTS_REQUIRED = 3
+
+    DIRS = 100
+    NAMES = ['file', 'stays', 'sub']
+
+    def _python(self, mount, script):
+        return mount.run_python(dedent(script).format(
+            path=mount.hostfs_mntpt, dirs=self.DIRS))
+
+    def _hide_names(self):
+        """
+        Get the MDS into the state where only its cache of missing names is left.
+        """
+        self.fs.set_allow_new_snaps(True)
+        self._python(self.mount_a, """
+            import os
+            top = "{path}/top"
+            for i in range({dirs}):
+                d = top + "/d%d" % i
+                os.makedirs(d + "/sub")
+                for name in ("file", "stays", "sub/inner"):
+                    open(d + "/" + name, "w").close()
+            os.mkdir(top + "/.snap/s1")
+            for i in range({dirs}):
+                d = top + "/d%d" % i
+                os.unlink(d + "/file")
+                os.unlink(d + "/sub/inner")
+                os.rmdir(d + "/sub")
+            os.mkdir("{path}/hot")
+            for i in range(12 * {dirs}):
+                open("{path}/hot/h%d" % i, "w").close()
+            os.sync()
+            """)
+
+        # start with an empty cache, and without bloom filters for the names
+        for mount in (self.mount_a, self.mount_b, self.mount_c):
+            mount.umount_wait()
+        self.fs.flush()
+        self.fs.rank_fail()
+        self.fs.wait_for_daemons()
+        for mount in (self.mount_a, self.mount_b, self.mount_c):
+            mount.mount_wait()
+
+        # files in use keep the upper part of the MDS cache busy
+        for mount in (self.mount_b, self.mount_c):
+            self._python(mount, """
+                import os
+                for i in range(12 * {dirs}):
+                    os.stat("{path}/hot/h%d" % i)
+                """)
+
+        # the MDS loads the directories, and later somebody looks for the names
+        self._python(self.mount_a, """
+            import os
+            for names in (("no_such_name",), ("file", "sub")):
+                for i in range({dirs}):
+                    for name in names:
+                        assert not os.path.exists("{path}/top/d%d/%s" % (i, name))
+            """)
+        self.mount_a.umount_wait()
+
+        # drop the oldest part of the cache: what came with the directories
+        self.config_set('mds', 'mds_cache_trim_decay_rate', '100000')
+        self.config_set('mds', 'mds_cache_trim_threshold', str(5 * self.DIRS))
+        time.sleep(1)
+        self.fs.ranks_tell(["cache", "drop", "1"])
+        self.config_rm('mds', 'mds_cache_trim_threshold')
+        self.config_rm('mds', 'mds_cache_trim_decay_rate')
+
+    def _missing_names(self):
+        return json.loads(self._python(self.mount_b, """
+            import json, os
+            missing = []
+            for i in range({dirs}):
+                d = "{path}/top/.snap/s1/d%d" % i
+                missing += [d + "/" + name for name in ("file", "stays", "sub", "sub/inner")
+                            if not os.path.exists(d + "/" + name)]
+                missing += ["listing of %s: %s" % (d, name) for name in ("file", "stays", "sub")
+                            if name not in os.listdir(d)]
+            print(json.dumps(missing))
+            """))
+
+    def test_names_are_found(self):
+        """
+        That lookups and listings of the snapshot still have them.
+        """
+        self._hide_names()
+        self.assertEqual(self._missing_names(), [])
+
+    def test_names_survive_split(self):
+        """
+        That they are not lost for ever when the MDS splits the directories.  It
+        writes the new parts from its cache then.
+        """
+        self._hide_names()
+        self._missing_names()
+        for i in range(self.DIRS):
+            self.fs.rank_asok(['dirfrag', 'split', f'/top/d{i}', '0/0', '1'])
+        time.sleep(5)
+        self.fs.flush()
+        self.fs.ranks_tell(["cache", "drop"])
+        self.fs.rank_fail()
+        self.fs.wait_for_daemons()
+        self.assertEqual(self._missing_names(), [])
