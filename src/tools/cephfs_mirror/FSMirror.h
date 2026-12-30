@@ -4,6 +4,7 @@
 #ifndef CEPHFS_MIRROR_FS_MIRROR_H
 #define CEPHFS_MIRROR_FS_MIRROR_H
 
+#include <atomic>
 #include "common/Formatter.h"
 #include "common/Thread.h"
 #include "mds/FSMap.h"
@@ -68,9 +69,10 @@ public:
     m_failed_ts = clock::now();
   }
 
-  bool is_blocklisted() {
-    std::scoped_lock locker(m_lock);
-    return is_blocklisted(locker);
+  // The threads of all peers call this for every entry and every block of data,
+  // so without a lock.
+  bool is_blocklisted() const {
+    return m_blocklisted;
   }
 
   monotime get_blocklisted_ts() {
@@ -80,7 +82,10 @@ public:
 
   void set_blocklisted_ts() {
     std::scoped_lock locker(m_lock);
-    m_blocklisted_ts = clock::now();
+    if (!m_blocklisted) {
+      m_blocklisted_ts = clock::now();
+      m_blocklisted = true;
+    }
   }
 
   Peers get_peers() {
@@ -102,18 +107,6 @@ public:
   void reopen_logs();
 
 private:
-  bool is_blocklisted(const std::scoped_lock<ceph::mutex> &locker) const {
-    bool blocklisted = false;
-    if (m_instance_watcher) {
-      blocklisted = m_instance_watcher->is_blocklisted();
-    }
-    if (m_mirror_watcher) {
-      blocklisted |= m_mirror_watcher->is_blocklisted();
-    }
-
-    return blocklisted;
-  }
-
   struct SnapListener : public InstanceWatcher::Listener {
     FSMirror *fs_mirror;
 
@@ -144,6 +137,7 @@ private:
     }
   };
 
+  std::atomic<bool> m_blocklisted = false;
   monotime m_blocklisted_ts;
   monotime m_failed_ts;
   CephContext *m_cct;
@@ -175,7 +169,7 @@ private:
 
   MirrorAdminSocketHook *m_asok_hook = nullptr;
 
-  MountRef m_mount;
+  MountRef m_mount = nullptr;
 
   PerfCounters *m_perf_counters;
 

@@ -5,7 +5,10 @@
 #include "common/ceph_context.h"
 #include "common/common_init.h"
 #include "common/debug.h"
+#include "common/ceph_json.h"
 #include "common/errno.h"
+#include "include/scope_guard.h"
+#include "include/stringify.h"
 
 #include "Utils.h"
 
@@ -19,7 +22,7 @@ namespace mirror {
 
 int connect(std::string_view client_name, std::string_view cluster_name,
             RadosRef *cluster, std::string_view mon_host, std::string_view cephx_key,
-            std::vector<const char *> args) {
+            std::vector<const char *> args, std::chrono::seconds timeout) {
   dout(20) << ": connecting to cluster=" << cluster_name << ", client=" << client_name
            << ", mon_host=" << mon_host << dendl;
 
@@ -38,6 +41,7 @@ int connect(std::string_view client_name, std::string_view cluster_name,
   int r = cct->_conf.parse_config_files(nullptr, nullptr, 0);
   if (r < 0 && r != -ENOENT) {
     derr << ": could not read ceph conf: " << ": " << cpp_strerror(r) << dendl;
+    cct->put();
     return r;
   }
 
@@ -70,6 +74,16 @@ int connect(std::string_view client_name, std::string_view cluster_name,
     }
   }
 
+  if (timeout.count() > 0) {
+    cct->_conf.set_val("client_mount_timeout", stringify(timeout.count()));
+  }
+
+  // For the CephFS client: save requests to the MDS.
+  // One for every file that is created or removed.
+  cct->_conf.set_val("client_avoid_redundant_lookups", "true");
+  // One for every directory in a listing.  Nobody needs the sizes of directories.
+  cct->_conf.set_val("client_dirsize_rbytes", "false");
+
   dout(10) << ": using mon addr=" << cct->_conf.get_val<std::string>("mon_host") << dendl;
 
   cluster->reset(new librados::Rados());
@@ -92,7 +106,7 @@ int connect(std::string_view client_name, std::string_view cluster_name,
 }
 
 int mount(RadosRef cluster, const Filesystem &filesystem, bool cross_check_fscid,
-          MountRef *mount) {
+          MountRef *mount, uint64_t session_timeout) {
   dout(20) << ": filesystem=" << filesystem << dendl;
 
   ceph_mount_info *cmi;
@@ -101,6 +115,12 @@ int mount(RadosRef cluster, const Filesystem &filesystem, bool cross_check_fscid
     derr << ": mount error: " << cpp_strerror(r) << dendl;
     return r;
   }
+  bool mounted = false;
+  auto cleanup = make_scope_guard([&] {
+    if (!mounted) {
+      ceph_release(cmi);
+    }
+  });
 
   r = ceph_conf_set(cmi, "client_mount_uid", "0");
   if (r < 0) {
@@ -135,7 +155,8 @@ int mount(RadosRef cluster, const Filesystem &filesystem, bool cross_check_fscid
     return r;
   }
 
-  ceph_set_session_timeout(cmi, 0);
+  // the MDS learns it when the session is opened
+  ceph_set_session_timeout(cmi, session_timeout);
 
   r = ceph_mount(cmi, NULL);
   if (r < 0) {
@@ -160,8 +181,28 @@ int mount(RadosRef cluster, const Filesystem &filesystem, bool cross_check_fscid
 
   dout(10) << ": mounted filesystem=" << filesystem << dendl;
 
+  mounted = true;
   *mount = cmi;
   return 0;
+}
+
+MountStatus get_mount_status(MountRef mount) {
+  MountStatus status;
+  char *buf = nullptr;
+  if (!mount || ceph_client_status(mount, &buf) < 0 || !buf) {
+    return status;
+  }
+  JSONParser parser;
+  if (parser.parse(buf, std::strlen(buf))) {
+    if (auto obj = parser.find_obj("blocklisted"); obj) {
+      status.blocklisted = obj->get_data() == "true";
+    }
+    if (auto obj = parser.find_obj("lost_changes"); obj) {
+      status.lost_changes = std::strtoull(obj->get_data().c_str(), nullptr, 10);
+    }
+  }
+  ceph_buffer_free(buf);
+  return status;
 }
 
 } // namespace mirror

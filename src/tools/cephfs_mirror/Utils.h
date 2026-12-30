@@ -4,6 +4,8 @@
 #ifndef CEPHFS_MIRROR_UTILS_H
 #define CEPHFS_MIRROR_UTILS_H
 
+#include <chrono>
+
 #include "Types.h"
 
 namespace cephfs {
@@ -11,10 +13,18 @@ namespace mirror {
 
 int connect(std::string_view client_name, std::string_view cluster_name,
             RadosRef *cluster, std::string_view mon_host={}, std::string_view cephx_key={},
-            std::vector<const char *> args={});
+            std::vector<const char *> args={}, std::chrono::seconds timeout={});
 
 int mount(RadosRef cluster, const Filesystem &filesystem, bool cross_check_fscid,
-          MountRef *mount);
+          MountRef *mount, uint64_t session_timeout=0);
+
+struct MountStatus {
+  // this client has been thrown out of its cluster
+  bool blocklisted = false;
+  // counts changes that got lost together with a session of the client
+  uint64_t lost_changes = 0;
+};
+MountStatus get_mount_status(MountRef mount);
 
 } // namespace mirror
 } // namespace cephfs

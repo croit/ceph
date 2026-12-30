@@ -6,6 +6,9 @@
 #define CEPHFS_MIRROR_FILE_MIRROR_POOL_H
 
 
+#include <atomic>
+#include <memory>
+
 #include "common/Formatter.h"
 #include "common/Thread.h"
 #include "common/config_obs.h"
@@ -22,6 +25,7 @@ class LocalSyncStat;
 class FileMirrorPool : public md_config_obs_t{
   public:
     FileMirrorPool(int num_threads);
+    ~FileMirrorPool();
     const char **get_tracked_conf_keys() const override;
     void handle_conf_change(const ConfigProxy &conf,
                             const std::set<std::string> &changed) override;
@@ -30,13 +34,20 @@ class FileMirrorPool : public md_config_obs_t{
     void deactivate_queue(int sync_idx);
     void sync_file_data(FileSyncMechanism *task, int sync_idx);
     void sync_file_data(std::queue<FileSyncMechanism *> *batch, int sync_idx);
+    // Do the threads run out of files?  Then a scanner should not wait until its
+    // local batch is full.  Only a hint, so without a lock.
+    bool is_hungry() const {
+      return queued_files < 2 * worker_count;
+    }
     int sync_start(const std::string &dir_root,
                    const std::shared_ptr<SnapSyncStat> &sync_stat,
                    bool low_level = false);
+    // Wait until all files are done.  The queue stays until sync_cleanup().
     void sync_finish(int idx, const std::string &dir_root);
+    // After that, another directory can get the index.
+    void sync_cleanup(int sync_idx);
     void update_state(int thread_count);
     void drain_queue(int idx = -1);
-    void sync_cleanup(int sync_idx);
     void dump_stats(Formatter *f);
     struct FileWorker {
       struct FileInfo {
@@ -69,6 +80,8 @@ class FileMirrorPool : public md_config_obs_t{
       ThreadState state = ThreadState::LOCKCONTEST;
       bool stop_called = true;
       bool active = false;
+      // for the data of the files, allocated when the first file is copied
+      std::unique_ptr<char[]> buffer;
       void dump(Formatter *f) {
         f->dump_unsigned("file_transferred", file_transferred);
         f->dump_string("thread_state", state_name[static_cast<int>(state)]);
@@ -94,33 +107,15 @@ class FileMirrorPool : public md_config_obs_t{
       std::condition_variable give_cv;
       bool low_level = false;
       std::shared_ptr<SnapSyncStat> sync_stat = nullptr;
-      LocalSyncStat* local_stat = nullptr;
+      std::atomic<int64_t> *queued_files = nullptr;
       bool done = false;
       bool active = true;
       std::unique_ptr<C_SaferCond> sync_finish_cond;
       SyncQueue(const std::string &dir_root,
-                const std::shared_ptr<SnapSyncStat> &sync_stat);
-      ~SyncQueue();
-      SyncQueue(const SyncQueue &other)
-          : dir_root(other.dir_root), sync_queue(other.sync_queue),
-            low_level(other.low_level), sync_stat(other.sync_stat),
-            local_stat(local_stat), done(other.done), active(other.active) {
-        sync_finish_cond = std::make_unique<C_SaferCond>();
-      }
-
-      SyncQueue& operator=(const SyncQueue& other) {
-        if (this != &other) {
-          dir_root = other.dir_root;
-          sync_queue = other.sync_queue;
-          low_level = other.low_level;
-          sync_stat = other.sync_stat;
-          local_stat = other.local_stat;
-          done = other.done;
-          active = other.active;
-          sync_finish_cond = std::make_unique<C_SaferCond>();
-        }
-        return *this;
-      }
+                const std::shared_ptr<SnapSyncStat> &sync_stat,
+                std::atomic<int64_t> *queued_files);
+      SyncQueue(const SyncQueue &) = delete;
+      SyncQueue& operator=(const SyncQueue &) = delete;
       void drain_queue();
       void set_low_level(bool _low_level) { low_level = _low_level; }
       bool get_low_level() { return low_level; }
@@ -137,6 +132,8 @@ class FileMirrorPool : public md_config_obs_t{
     int qlimit;
     std::vector<FileWorker *> file_workers;
     std::vector<int> unassigned_sync_ids;
+    std::atomic<int64_t> queued_files = 0; // in all queues
+    std::atomic<int64_t> worker_count = 0;
     int sync_count = 0;
     bool active;
   };

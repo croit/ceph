@@ -221,7 +221,8 @@ void FSMirror::init(Context *on_finish) {
     return;
   }
 
-  r = mount(m_cluster, m_filesystem, true, &m_mount);
+  r = mount(m_cluster, m_filesystem, true, &m_mount,
+            g_ceph_context->_conf.get_val<uint64_t>("cephfs_mirror_local_timeout"));
   if (r < 0) {
     m_init_failed = true;
     m_ioctx.close();
@@ -264,11 +265,17 @@ void FSMirror::shutdown(Context *on_finish) {
 void FSMirror::shutdown_peer_replayers() {
   dout(20) << dendl;
 
-  for (auto &[peer, peer_replayer] : m_peer_replayers) {
+  // the watchers are still there, and look at the list with the lock
+  decltype(m_peer_replayers) peer_replayers;
+  {
+    std::scoped_lock locker(m_lock);
+    std::swap(peer_replayers, m_peer_replayers);
+  }
+  for (auto &[peer, peer_replayer] : peer_replayers) {
     dout(5) << ": shutting down replayer for peer=" << peer << dendl;
     shutdown_replayer(peer_replayer.get());
   }
-  m_peer_replayers.clear();
+  peer_replayers.clear();
 
   shutdown_mirror_watcher();
 }
@@ -442,6 +449,7 @@ void FSMirror::add_peer(const Peer &peer) {
   auto replayer = std::make_unique<PeerReplayer>(
       m_cct, this, m_cluster, m_filesystem, peer, m_directories, m_mount,
       m_service_daemon, file_mirror_pool);
+  // This does not wait for the remote cluster, the replayer keeps trying.
   int r = init_replayer(replayer.get());
   if (r < 0) {
     m_service_daemon->add_or_update_peer_attribute(m_filesystem.fscid, peer,
@@ -489,6 +497,7 @@ void FSMirror::client_status(Formatter *f) {
       JSONFormattable jf;
       jf.decode_json(&parser);
       jf.encode_json("", f);
+      ceph_buffer_free(buf);
     }
   }
 }
@@ -498,7 +507,7 @@ void FSMirror::mirror_status(Formatter *f) {
   f->open_object_section("status");
   if (m_init_failed) {
     f->dump_string("state", "failed");
-  } else if (is_blocklisted(locker)) {
+  } else if (is_blocklisted()) {
     f->dump_string("state", "blocklisted");
   } else {
     // dump rados addr for blocklist test

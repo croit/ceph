@@ -4,6 +4,7 @@
 #ifndef CEPHFS_MIRROR_MIRROR_WATCHER_H
 #define CEPHFS_MIRROR_MIRROR_WATCHER_H
 
+#include <atomic>
 #include <string_view>
 
 #include "common/ceph_mutex.h"
@@ -43,13 +44,13 @@ public:
                      uint64_t notifier_id, bufferlist& bl) override;
   void handle_rewatch_complete(int r) override;
 
-  bool is_blocklisted() {
-    std::scoped_lock locker(m_lock);
+  // No m_lock here: FSMirror calls these with its own lock held, and
+  // handle_rewatch_complete() calls FSMirror.
+  bool is_blocklisted() const {
     return m_blocklisted;
   }
 
-  bool is_failed() {
-    std::scoped_lock locker(m_lock);
+  bool is_failed() const {
     return m_failed;
   }
 
@@ -65,8 +66,8 @@ private:
   Context *m_on_init_finish = nullptr;
   Context *m_on_shutdown_finish = nullptr;
 
-  bool m_blocklisted = false;
-  bool m_failed = false;
+  std::atomic<bool> m_blocklisted = false;
+  std::atomic<bool> m_failed = false;
 
   void register_watcher();
   void handle_register_watcher(int r);

@@ -32,6 +32,16 @@ FileMirrorPool::FileMirrorPool(int num_threads)
       g_ceph_context->_conf.get_val<uint64_t>("cephfs_mirror_file_queue_size");
 }
 
+FileMirrorPool::~FileMirrorPool() {
+  g_conf().remove_observer(this);
+  for (auto &file_worker : file_workers) {
+    delete file_worker;
+  }
+  for (auto &sync_queue : sync_queues) {
+    delete sync_queue;
+  }
+}
+
 void FileMirrorPool::activate() {
   {
     std::scoped_lock lock(mtx);
@@ -41,6 +51,7 @@ void FileMirrorPool::activate() {
       file_workers[i] = new FileWorker();
       file_workers[i]->activate();
     }
+    worker_count = num_threads;
   }
   for (int i = 0; i < num_threads; ++i) {
     file_workers[i]->worker =
@@ -52,6 +63,9 @@ void FileMirrorPool::activate() {
 void FileMirrorPool::deactivate() {
   {
     std::scoped_lock lock(mtx);
+    if (!active) {
+      return;
+    }
     active = false;
     for (auto &file_worker : file_workers) {
       file_worker->deactivate();
@@ -91,6 +105,7 @@ void FileMirrorPool::run(FileWorker *file_worker) {
   int sync_idx = -1;
   FileSyncMechanism *task;
   SyncQueue *sq = nullptr;
+  LocalSyncStat local_stat;
   bool sq_active = true;
   bool mirror_active = true;
   bool found_task = false;
@@ -125,6 +140,7 @@ void FileMirrorPool::run(FileWorker *file_worker) {
       file_worker->current_syncing_file.peer_uid = task->get_peer_uid();
       file_worker->current_syncing_file.file_size = task->get_file_size();
       sq->sync_queue.pop();
+      --queued_files;
       if (sq->sync_stat) {
         sq->sync_stat->current_stat.files_data_synced++;
         sq->sync_stat->current_stat.file_bytes_synced +=
@@ -144,8 +160,12 @@ void FileMirrorPool::run(FileWorker *file_worker) {
       mirror_active = active;
       found_task = true;
     }
-    task->local_stat = sq->local_stat;
+    task->local_stat = &local_stat;
     task->complete((sq_active && mirror_active) ? sq->get_low_level() : -1);
+    // the file is still in flight, so nobody else touches the pointer
+    if (sq->sync_stat) {
+      local_stat.flush(sq->sync_stat->current_stat);
+    }
   }
 }
 
@@ -169,12 +189,14 @@ void FileMirrorPool::sync_file_data(FileSyncMechanism *task, int sync_idx) {
       sync_ring.emplace(sync_idx);
     }
     sq->sync_queue.emplace(task);
+    ++queued_files;
   }
   pick_cv.notify_one();
 }
 
 void FileMirrorPool::sync_file_data(std::queue<FileSyncMechanism *> *batch,
                                     int sync_idx) {
+  bool single = batch->size() == 1;
   {
     std::unique_lock<std::mutex> lock(mtx);
     auto sq = sync_queues[sync_idx];
@@ -197,13 +219,18 @@ void FileMirrorPool::sync_file_data(std::queue<FileSyncMechanism *> *batch,
     if (sq->sync_queue.empty() && !batch->empty()) {
       sync_ring.emplace(sync_idx);
     }
+    queued_files += batch->size();
     while (!batch->empty()) {
       auto task = batch->front();
       sq->sync_queue.emplace(task);
       batch->pop();
     }
   }
-  pick_cv.notify_all();
+  if (single) {
+    pick_cv.notify_one();
+  } else {
+    pick_cv.notify_all();
+  }
 }
 
 int FileMirrorPool::sync_start(const std::string &dir_root,
@@ -215,27 +242,22 @@ int FileMirrorPool::sync_start(const std::string &dir_root,
     sync_idx = unassigned_sync_ids.back();
     delete sync_queues[sync_idx];
     sync_queues[sync_idx] = nullptr;
-    sync_queues[sync_idx] = new SyncQueue(dir_root, sync_stat);
+    sync_queues[sync_idx] = new SyncQueue(dir_root, sync_stat, &queued_files);
     sync_queues[sync_idx]->set_low_level(low_level);
     unassigned_sync_ids.pop_back();
   } else {
     sync_idx = sync_count++;
-    sync_queues.emplace_back(new SyncQueue(dir_root, sync_stat));
+    sync_queues.emplace_back(new SyncQueue(dir_root, sync_stat, &queued_files));
     sync_queues.back()->set_low_level(low_level);
   }
   return sync_idx;
 }
 
 void FileMirrorPool::sync_cleanup(int sync_idx) {
+  std::scoped_lock lock(mtx);
   ceph_assert(sync_idx >= 0 && sync_idx < sync_queues.size());
   sync_queues[sync_idx]->drain_queue();
-  if (sync_queues[sync_idx]->sync_stat) {
-    if (sync_queues[sync_idx]->local_stat) {
-      sync_queues[sync_idx]->local_stat->flush(
-          sync_queues[sync_idx]->sync_stat->current_stat);
-    }
-    sync_queues[sync_idx]->sync_stat = nullptr;
-  }
+  sync_queues[sync_idx]->sync_stat = nullptr;
   unassigned_sync_ids.push_back(sync_idx);
 }
 
@@ -252,71 +274,51 @@ void FileMirrorPool::sync_finish(int sync_idx, const std::string &dir_root) {
   else {
     lock.unlock();
     sq->sync_finish_cond->wait();
-    lock.lock();
   }
-  sync_cleanup(sync_idx);
 }
 
 void FileMirrorPool::update_state(int thread_count) {
-  std::unique_lock<std::mutex> lock(mtx);
-  if (!active) {
-    return;
-  }
-  if (thread_count == num_threads) {
-    return;
-  }
-
-  if (thread_count < num_threads) {
-    for (int i = thread_count; i < num_threads; ++i) {
-      file_workers[i]->deactivate();
-      dout(0) << ": Lazy shutdown of thread no " << i
-              << " from file mirror threadpool" << dendl;
+  std::vector<FileWorker *> finished;
+  {
+    std::scoped_lock lock(mtx);
+    if (!active || thread_count == num_threads) {
+      return;
     }
-    num_threads = thread_count;
-    lock.unlock();
-    pick_cv.notify_all();
-  } else {
-    int i;
-    for (i = num_threads; i < file_workers.size() && num_threads < thread_count;
-         ++i) {
-      if (file_workers[i]->active) {
-        std::swap(file_workers[i], file_workers[num_threads]);
-        file_workers[num_threads++]->activate();
-        dout(0) << ": Reactivating thread no " << i
-                << " of file mirror threadpool" << dendl;
+    dout(0) << ": updating number of threads in file mirror threadpool from "
+            << num_threads << " to " << thread_count << dendl;
+    // A thread that has to stop finishes its file first.  Until then it stays at
+    // the end of the list, and works on if it is needed again.
+    while (num_threads > thread_count) {
+      file_workers[--num_threads]->deactivate();
+    }
+    for (auto it = file_workers.begin() + num_threads;
+         it != file_workers.end();) {
+      if ((*it)->active) {
+        ++it;
+      } else {
+        finished.push_back(*it);
+        it = file_workers.erase(it);
       }
     }
-    for (i = (int)file_workers.size() - 1; i >= num_threads; --i) {
-      if (num_threads == thread_count && file_workers[i]->active) {
-        break;
+    while (num_threads < thread_count) {
+      if (num_threads == (int)file_workers.size()) {
+        auto file_worker = new FileWorker();
+        file_worker->activate();
+        file_worker->worker =
+            std::thread(&FileMirrorPool::run, this, file_worker);
+        file_workers.push_back(file_worker);
+      } else {
+        file_workers[num_threads]->activate();
       }
+      ++num_threads;
     }
-    lock.unlock();
-    pick_cv.notify_all();
-    if (i < num_threads) {
-      for (i = (int)file_workers.size() - 1; i >= num_threads; --i) {
-        file_workers[i]->join();
-        dout(0) << ": Force shutdown of already lazy shut thread having "
-                   "thread no "
-                << i << " from file mirror threadpool" << dendl;
-        delete file_workers[i];
-        file_workers[i] = nullptr;
-        file_workers.pop_back();
-      }
-    }
-
-    for (i = num_threads; i < thread_count; ++i) {
-      file_workers.emplace_back(new FileWorker());
-      file_workers[i]->activate();
-      file_workers[i]->worker =
-          std::thread(&FileMirrorPool::run, this, file_workers[i]);
-      dout(0) << ": Creating thread no " << i << " in file mirror threadpool"
-              << dendl;
-    }
-    num_threads = thread_count;
+    worker_count = num_threads;
   }
-  dout(0) << ": updating number of threads in file mirror threadpool to"
-          << thread_count << dendl;
+  pick_cv.notify_all();
+  for (auto &file_worker : finished) {
+    file_worker->join();
+    delete file_worker;
+  }
 }
 
 void FileMirrorPool::handle_conf_change(const ConfigProxy &conf,
@@ -342,19 +344,12 @@ const char **FileMirrorPool::get_tracked_conf_keys() const {
 }
 
 FileMirrorPool::SyncQueue::SyncQueue(
-    const std::string &dir_root, const std::shared_ptr<SnapSyncStat> &sync_stat)
-    : dir_root(dir_root), sync_stat(sync_stat) {
-  local_stat = new LocalSyncStat();
+    const std::string &dir_root, const std::shared_ptr<SnapSyncStat> &sync_stat,
+    std::atomic<int64_t> *queued_files)
+    : dir_root(dir_root), sync_stat(sync_stat), queued_files(queued_files) {
   sync_finish_cond = std::make_unique<C_SaferCond>();
   done = false;
   active = true;
-}
-
-FileMirrorPool::SyncQueue::~SyncQueue() {
-  if (local_stat) {
-    delete local_stat;
-    local_stat = nullptr;
-  }
 }
 
 void FileMirrorPool::SyncQueue::dec_in_flight() {
@@ -372,6 +367,7 @@ void FileMirrorPool::SyncQueue::drain_queue() {
     auto &task = sync_queue.front();
     task->complete(-1);
     sync_queue.pop();
+    --*queued_files;
     dec_in_flight();
   }
   give_cv.notify_all();

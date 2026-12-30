@@ -2,6 +2,7 @@
 // vim: ts=8 sw=2 smarttab
 
 #include <stack>
+#include <unordered_set>
 #include <fcntl.h>
 #include <algorithm>
 #include <sys/time.h>
@@ -16,6 +17,7 @@
 #include "common/perf_counters.h"
 #include "common/perf_counters_collection.h"
 #include "common/perf_counters_key.h"
+#include "common/strtol.h"
 #include "include/stringify.h"
 #include "FSMirror.h"
 #include "PeerReplayer.h"
@@ -54,6 +56,7 @@ namespace mirror {
 namespace {
 
 const std::string PEER_CONFIG_KEY_PREFIX = "cephfs/mirror/peer";
+const std::string SERVICE_DAEMON_PEER_INIT_FAILED_KEY("peer_init_failed");
 
 std::string snapshot_dir_path(CephContext *cct, const std::string &path) {
   return path + "/" + cct->_conf->client_snapdir;
@@ -95,6 +98,14 @@ std::map<std::string, std::string> decode_snap_metadata(snap_metadata *snap_meta
   }
 
   return metadata;
+}
+
+// The value of an xattr that is a number.  The MDS can append something to it.
+int parse_number(char *buf, int len, uint64_t *value) {
+  buf[len] = '\0';
+  char *end;
+  *value = std::strtoull(buf, &end, 10);
+  return end == buf ? -EINVAL : 0;
 }
 
 std::string peer_config_key(const std::string &fs_name, const std::string &uuid) {
@@ -417,7 +428,9 @@ void PeerReplayer::handle_conf_change(const ConfigProxy &conf,
   if (changed.count("cephfs_mirror_remote_timeout")) {
     remote_timeout =
         g_ceph_context->_conf.get_val<uint64_t>("cephfs_mirror_remote_timeout");
-    ceph_set_session_timeout(m_remote_mount, remote_timeout);
+    if (m_remote_mount) {
+      ceph_set_session_timeout(m_remote_mount, remote_timeout);
+    }
   }
   if (changed.count("cephfs_mirror_local_timeout")) {
     local_timeout =
@@ -546,7 +559,7 @@ const char **PeerReplayer::get_tracked_conf_keys() const {
 }
 
 int PeerReplayer::init() {
-  dout(0) << ": version--> 57" << dendl;
+  dout(0) << ": version--> 58" << dendl;
   dout(20) << ": initial dir list=[" << m_directories << "]" << dendl;
   for (auto &dir_root : m_directories) {
     m_snap_sync_stats.emplace(dir_root, std::make_shared<SnapSyncStat>());
@@ -556,6 +569,29 @@ int PeerReplayer::init() {
   m_service_daemon->update_peer_info(m_filesystem.fscid, m_peer,
                                      m_snap_sync_stats);
 
+  m_local_perms = ceph_mount_perms(m_local_mount);
+
+  InodeRawPtr raw_ptr = nullptr;
+  int r = ceph_ll_lookup_root(m_local_mount, &raw_ptr);
+  if (r < 0) {
+    derr
+        << ": error occurred while doing low level lookup on local root inode: "
+        << cpp_strerror(r) << dendl;
+    return r;
+  }
+  m_local_root_inode = create_inode_shared_ptr(m_local_mount, raw_ptr);
+
+  std::scoped_lock locker(m_lock);
+  nr_replayers = max_concurrent_directory_syncs =
+      g_ceph_context->_conf.get_val<uint64_t>(
+          "cephfs_mirror_max_concurrent_directory_syncs");
+  // It connects to the remote cluster first.  That can take a while, or fail for
+  // now, and nobody has to wait for it.
+  scanner_thread = std::make_unique<std::thread>(&PeerReplayer::run_scan, this);
+  return 0;
+}
+
+int PeerReplayer::connect_remote() {
   auto &remote_client = m_peer.remote.client_name;
   auto &remote_cluster = m_peer.remote.cluster_name;
   auto remote_filesystem = Filesystem{0, m_peer.remote.fs_name};
@@ -595,49 +631,122 @@ int PeerReplayer::init() {
     }
   }
 
-  r = connect(remote_client, remote_cluster, &m_remote_cluster, mon_host, cephx_key);
+  RadosRef cluster;
+  r = connect(remote_client, remote_cluster, &cluster, mon_host, cephx_key, {},
+              g_ceph_context->_conf.get_val<std::chrono::seconds>(
+                  "cephfs_mirror_mount_timeout"));
   if (r < 0) {
     derr << ": error connecting to remote cluster: " << cpp_strerror(r)
          << dendl;
     return r;
   }
 
-  r = mount(m_remote_cluster, remote_filesystem, false, &m_remote_mount);
+  MountRef mnt = nullptr;
+  r = mount(cluster, remote_filesystem, false, &mnt, remote_timeout);
   if (r < 0) {
-    m_remote_cluster.reset();
     derr << ": error mounting remote filesystem=" << remote_filesystem << dendl;
     return r;
   }
 
-  m_local_perms = ceph_mount_perms(m_local_mount);
-  m_remote_perms = ceph_mount_perms(m_remote_mount);
-
   InodeRawPtr raw_ptr = nullptr;
-  r = ceph_ll_lookup_root(m_local_mount, &raw_ptr);
-  if (r < 0) {
-    derr
-        << ": error occurred while doing low level lookup on local root inode: "
-        << cpp_strerror(r) << dendl;
-    return r;
-  }
-  m_local_root_inode = create_inode_shared_ptr(m_local_mount, raw_ptr);
-
-  raw_ptr = nullptr;
-  r = ceph_ll_lookup_root(m_remote_mount, &raw_ptr);
+  r = ceph_ll_lookup_root(mnt, &raw_ptr);
   if (r < 0) {
     derr << ": error occurred while doing low level lookup on remote root "
             "inode: "
          << cpp_strerror(r) << dendl;
+    ceph_unmount(mnt);
+    ceph_release(mnt);
     return r;
   }
-  m_remote_root_inode = create_inode_shared_ptr(m_remote_mount, raw_ptr);
 
   std::scoped_lock locker(m_lock);
-  nr_replayers = max_concurrent_directory_syncs =
-      g_ceph_context->_conf.get_val<uint64_t>(
-          "cephfs_mirror_max_concurrent_directory_syncs");
-  scanner_thread = std::make_unique<std::thread>(&PeerReplayer::run_scan, this);
+  m_remote_cluster = cluster;
+  m_remote_mount = mnt;
+  m_remote_perms = ceph_mount_perms(m_remote_mount);
+  m_remote_root_inode = create_inode_shared_ptr(m_remote_mount, raw_ptr);
   return 0;
+}
+
+// Only if no directory is registered.
+void PeerReplayer::disconnect_remote() {
+  std::unique_lock locker(m_lock);
+  m_remote_root_inode = nullptr;
+  MountRef mnt = m_remote_mount;
+  m_remote_mount = nullptr;
+  RadosRef cluster = std::move(m_remote_cluster);
+  m_remote_cluster.reset();
+  locker.unlock();
+
+  if (mnt) {
+    ceph_unmount(mnt);
+    ceph_release(mnt);
+  }
+}
+
+// The remote cluster may be down, or out of reach, now or later.  Keep trying.
+bool PeerReplayer::wait_for_remote(std::unique_lock<ceph::mutex> &locker) {
+  bool failed = false;
+  while (!is_stopping()) {
+    locker.unlock();
+    int r = connect_remote();
+    locker.lock();
+    if (r == 0) {
+      // also if this is a new replayer after one that could not connect
+      m_service_daemon->add_or_update_peer_attribute(
+          m_filesystem.fscid, m_peer, SERVICE_DAEMON_PEER_INIT_FAILED_KEY,
+          false);
+      dout(0) << ": connected to the remote file system" << dendl;
+      return true;
+    }
+    if (!failed) {
+      failed = true;
+      m_service_daemon->add_or_update_peer_attribute(
+          m_filesystem.fscid, m_peer, SERVICE_DAEMON_PEER_INIT_FAILED_KEY, true);
+    }
+    auto interval = g_ceph_context->_conf.get_val<std::chrono::seconds>(
+        "cephfs_mirror_restart_mirror_on_failure_interval");
+    if (interval.count() == 0) {
+      derr << ": no connection to the remote file system, giving up" << dendl;
+      return false;
+    }
+    derr << ": no connection to the remote file system, next try in "
+         << interval.count() << " seconds" << dendl;
+    m_cond.wait_for(locker, interval, [this] { return is_stopping(); });
+  }
+  return false;
+}
+
+// After a failed sync: has one of our clients been thrown out of its cluster?  It
+// will not come back by itself.  The watchers of FSMirror do not notice it, they
+// use another client.
+bool PeerReplayer::check_mounts(std::unique_lock<ceph::mutex> &locker) {
+  m_check_mounts = false;
+  locker.unlock();
+  bool local = get_mount_status(m_local_mount).blocklisted;
+  bool remote = get_mount_status(m_remote_mount).blocklisted;
+  if (local) {
+    derr << ": local client is blocklisted" << dendl;
+    // Mirror starts everything for this file system again
+    m_fs_mirror->set_blocklisted_ts();
+    locker.lock();
+    return false;
+  }
+  locker.lock();
+  if (!remote) {
+    return true;
+  }
+  derr << ": remote client is blocklisted, connecting again" << dendl;
+  for (auto &[dir_root, registry] : m_registered) {
+    registry->set_failed(-EBLOCKLISTED);
+  }
+  m_cond.wait(locker, [this] { return is_stopping() || m_registered.empty(); });
+  if (is_stopping()) {
+    return false;
+  }
+  locker.unlock();
+  disconnect_remote();
+  locker.lock();
+  return wait_for_remote(locker);
 }
 
 void PeerReplayer::shutdown() {
@@ -652,36 +761,38 @@ void PeerReplayer::shutdown() {
       file_mirror_pool.deactivate_queue(sync_idx);
     }
   }
-  locker.unlock();
+  m_cond.notify_all();
   dout(20) << dendl;
+
+  locker.unlock();
+
+  // first the one that starts the others
+  if (scanner_thread) {
+    scanner_thread->join();
+    dout(0) << ": scanner threads joined" << dendl;
+  }
   {
     std::scoped_lock thread_map_locker(thread_map_lock);
     for (auto &[dir, thread_ptr] : thread_map) {
       thread_ptr->join();
     }
+    thread_map.clear();
     dout(0) << ": All threads joined" << dendl;
   }
-  locker.lock();
-  m_cond.notify_all();
-  locker.unlock();
 
-  scanner_thread->join();
-  dout(0) << ": scanner threads joined" << dendl;
-
-  locker.lock();
   m_local_root_inode = nullptr;
-  m_remote_root_inode = nullptr;
-  ceph_unmount(m_remote_mount);
-  ceph_release(m_remote_mount);
-  m_remote_mount = nullptr;
-  m_remote_cluster.reset();
+  disconnect_remote();
 }
 
 void PeerReplayer::add_directory(string_view dir_root) {
   dout(20) << ": dir_root=" << dir_root << dendl;
 
   std::scoped_lock locker(m_lock);
-  m_directories.emplace_back(dir_root);
+  // the manager sends all directories again when it has been restarted
+  if (std::find(m_directories.begin(), m_directories.end(), dir_root) ==
+      m_directories.end()) {
+    m_directories.emplace_back(dir_root);
+  }
   m_snap_sync_stats.emplace(dir_root, std::make_shared <SnapSyncStat> ());
   m_service_daemon->update_peer_info(m_filesystem.fscid, m_peer,
                                      m_snap_sync_stats);
@@ -716,28 +827,13 @@ void PeerReplayer::remove_directory(string_view dir_root) {
   m_cond.notify_all();
 }
 
-int PeerReplayer::register_directory(const std::string &dir_root) {
-  dout(20) << ": dir_root=" << dir_root << dendl;
-  ceph_assert(m_registered.find(dir_root) == m_registered.end());
-
-  DirRegistry* registry = new DirRegistry();
-  int r = try_lock_directory(dir_root, registry);
-  if (r < 0) {
-    return r;
-  }
-
-  dout(5) << ": dir_root=" << dir_root << " registered" << dendl;
-  m_registered.emplace(dir_root, registry);
-  return 0;
-}
-
+// The registry must have been released with unlock_directory() before.
 void PeerReplayer::unregister_directory(const std::string &dir_root) {
   dout(20) << ": dir_root=" << dir_root << dendl;
 
   auto it = m_registered.find(dir_root);
   ceph_assert(it != m_registered.end());
 
-  unlock_directory(it->first, it->second);
   delete it->second;
   it->second = nullptr;
   m_registered.erase(it);
@@ -762,7 +858,7 @@ int PeerReplayer::try_lock_directory(const std::string &dir_root,
   if (r == -ENOENT) {
     // we snap under dir_root, so mode does not matter much
     r = ceph_mkdirs(m_remote_mount, dir_root.c_str(), 0755);
-    if (r < 0) {
+    if (r < 0 && r != -EEXIST) {
       derr << ": failed to create remote directory=" << dir_root << ": " << cpp_strerror(r)
            << dendl;
       return r;
@@ -776,11 +872,11 @@ int PeerReplayer::try_lock_directory(const std::string &dir_root,
     }
   }
 
-  int fd = r;
+  registry->fd = r;
 
   if (lock_directory_before_sync) {
-    uint64_t key = m_snap_sync_stats.at(dir_root)->dir_lock_key;
-    r = ceph_flock(m_remote_mount, fd, LOCK_EX | LOCK_NB, (uint64_t)key);
+    r = ceph_flock(m_remote_mount, registry->fd, LOCK_EX | LOCK_NB,
+                   registry->lock_key);
     if (r != 0) {
       if (r == -EWOULDBLOCK) {
         dout(5) << ": dir_root=" << dir_root << " is locked by cephfs-mirror, "
@@ -789,39 +885,35 @@ int PeerReplayer::try_lock_directory(const std::string &dir_root,
         derr << ": failed to lock dir_root=" << dir_root << ": "
              << cpp_strerror(r) << dendl;
       }
-
-      r = ceph_close(m_remote_mount, fd);
-      if (r < 0) {
-        derr << ": failed to close (cleanup) remote dir_root=" << dir_root
-             << ": " << cpp_strerror(r) << dendl;
-      }
       return r;
     }
+    registry->locked = true;
 
     dout(10) << ": dir_root=" << dir_root << " locked" << dendl;
   }
 
-  registry->fd = fd;
   return 0;
 }
 
 void PeerReplayer::unlock_directory(const std::string &dir_root, DirRegistry* registry) {
   dout(20) << ": dir_root=" << dir_root << dendl;
   int r = 0;
-  if (lock_directory_before_sync) {
-    r = ceph_flock(m_remote_mount, registry->fd, LOCK_UN,
-                   (uint64_t)m_snap_sync_stats.at(dir_root)->dir_lock_key);
+  if (registry->locked) {
+    r = ceph_flock(m_remote_mount, registry->fd, LOCK_UN, registry->lock_key);
     if (r < 0) {
       derr << ": failed to unlock remote dir_root=" << dir_root << ": "
            << cpp_strerror(r) << dendl;
-      return;
     }
+    registry->locked = false;
   }
 
-  r = ceph_close(m_remote_mount, registry->fd);
-  if (r < 0) {
-    derr << ": failed to close remote dir_root=" << dir_root << ": " << cpp_strerror(r)
-         << dendl;
+  if (registry->fd >= 0) {
+    r = ceph_close(m_remote_mount, registry->fd);
+    if (r < 0) {
+      derr << ": failed to close remote dir_root=" << dir_root << ": " << cpp_strerror(r)
+           << dendl;
+    }
+    registry->fd = -1;
   }
 
   dout(10) << ": dir_root=" << dir_root << " unlocked" << dendl;
@@ -847,13 +939,17 @@ int PeerReplayer::build_snap_map(const std::string &dir_root,
     return r;
   }
 
-  std::set<std::string> snaps;
+  std::map<std::string, uint64_t> snaps;
   struct dirent entry;
-  while ((r = ceph_readdir_r(mnt, dirp, &entry)) > 0) {
+  struct ceph_statx stx;
+  while ((r = ceph_readdirplus_r(mnt, dirp, &entry, &stx, 0,
+                                 AT_SYMLINK_NOFOLLOW | AT_STATX_DONT_SYNC,
+                                 nullptr)) > 0) {
     auto d_name = std::string(entry.d_name);
     dout(20) << ": entry=" << d_name << dendl;
     if (d_name != "." && d_name != ".." && d_name.rfind("_", 0) != 0) {
-      snaps.emplace(d_name);
+      // the device is the id of the snapshot
+      snaps.emplace(d_name, stx.stx_dev);
     }
   }
   if (r < 0) {
@@ -866,7 +962,12 @@ int PeerReplayer::build_snap_map(const std::string &dir_root,
   }
 
   int rv = 0;
-  for (auto &snap : snaps) {
+  for (auto &[snap, id] : snaps) {
+    if (!is_remote) {
+      snap_map->emplace(id, snap);
+      continue;
+    }
+    // the id of the local snapshot is in the metadata of the remote one
     snap_info info;
     auto snap_path = snapshot_path(snap_dir, snap);
     r = ceph_get_snap_info(mnt, snap_path.c_str(), &info);
@@ -877,31 +978,38 @@ int PeerReplayer::build_snap_map(const std::string &dir_root,
       break;
     }
 
-    uint64_t snap_id;
-    if (is_remote) {
-      if (!info.nr_snap_metadata) {
-        std::string failed_reason = "snapshot '" + snap  + "' has invalid metadata";
-        derr << ": " << failed_reason << dendl;
-        {
-          std::scoped_lock locker(m_lock);
-          m_snap_sync_stats.at(dir_root)->last_failed_reason = failed_reason;
+    uint64_t snap_id = 0;
+    if (!info.nr_snap_metadata) {
+      std::string failed_reason = "snapshot '" + snap  + "' has invalid metadata";
+      derr << ": " << failed_reason << dendl;
+      {
+        std::scoped_lock locker(m_lock);
+        auto stat_it = m_snap_sync_stats.find(dir_root);
+        if (stat_it != m_snap_sync_stats.end()) {
+          stat_it->second->last_failed_reason = failed_reason;
         }
+      }
+      rv = -EINVAL;
+    } else {
+      auto metadata = decode_snap_metadata(info.snap_metadata, info.nr_snap_metadata);
+      dout(20) << ": snap_path=" << snap_path << ", metadata=" << metadata << dendl;
+      auto it = metadata.find(PRIMARY_SNAP_ID_KEY);
+      if (it == metadata.end()) {
+        derr << ": snap_path=" << snap_path << " has missing \"" << PRIMARY_SNAP_ID_KEY
+             << "\" in metadata" << dendl;
         rv = -EINVAL;
       } else {
-        auto metadata = decode_snap_metadata(info.snap_metadata, info.nr_snap_metadata);
-        dout(20) << ": snap_path=" << snap_path << ", metadata=" << metadata << dendl;
-        auto it = metadata.find(PRIMARY_SNAP_ID_KEY);
-        if (it == metadata.end()) {
-          derr << ": snap_path=" << snap_path << " has missing \"" << PRIMARY_SNAP_ID_KEY
-               << "\" in metadata" << dendl;
+        std::string err;
+        snap_id = strict_strtoll(it->second, 10, &err);
+        if (!err.empty()) {
+          derr << ": snap_path=" << snap_path << " has invalid \""
+               << PRIMARY_SNAP_ID_KEY << "\": " << it->second << dendl;
           rv = -EINVAL;
-        } else {
-          snap_id = std::stoull(it->second);
         }
-        ceph_free_snap_info_buffer(&info);
       }
-    } else {
-      snap_id = info.id;
+    }
+    if (info.nr_snap_metadata) {
+      ceph_free_snap_info_buffer(&info);
     }
 
     if (rv != 0) {
@@ -947,9 +1055,10 @@ int PeerReplayer::propagate_snap_renames(
     const std::map<uint64_t, std::pair<std::string, std::string>> &snaps) {
   dout(10) << ": dir_root=" << dir_root << ", renamed snapshots=" << snaps << dendl;
 
-  for (auto &[_, snapp] : snaps) {
-    auto from = snapshot_path(m_cct, dir_root, snapp.first);
-    auto to = snapshot_path(m_cct, dir_root, snapp.second);
+  auto rename_snap = [&](const std::string &from_name,
+                         const std::string &to_name) {
+    auto from = snapshot_path(m_cct, dir_root, from_name);
+    auto to = snapshot_path(m_cct, dir_root, to_name);
     dout(20) << ": renaming dir_root=" << dir_root << ", snapshot from="
              << from << ", to=" << to << dendl;
     int r = ceph_rename(m_remote_mount, from.c_str(), to.c_str());
@@ -957,8 +1066,36 @@ int PeerReplayer::propagate_snap_renames(
       derr << ": failed to rename remote snap dir_root=" << dir_root
            << ", snapshot from =" << from << ", to=" << to << ": "
            << cpp_strerror(r) << dendl;
+    }
+    return r;
+  };
+
+  auto todo = snaps;
+  while (!todo.empty()) {
+    // The new name of one snapshot can be the old name of another one.  Take one
+    // whose new name is free.
+    auto it = std::find_if(todo.begin(), todo.end(), [&todo](auto &snap) {
+      return std::none_of(todo.begin(), todo.end(), [&snap](auto &other) {
+        return other.second.first == snap.second.second;
+      });
+    });
+    if (it == todo.end()) {
+      // They have changed names in a circle.  Move one out of the way.  If we do
+      // not get further, the next scan finds it by its id.
+      it = todo.begin();
+      auto tmp_name = "cephfs-mirror-" + stringify(it->first);
+      int r = rename_snap(it->second.first, tmp_name);
+      if (r < 0) {
+        return r;
+      }
+      it->second.first = tmp_name;
+      continue;
+    }
+    int r = rename_snap(it->second.first, it->second.second);
+    if (r < 0) {
       return r;
     }
+    todo.erase(it);
     inc_renamed_snap(dir_root);
     if (m_perf_counters) {
       m_perf_counters->inc(l_cephfs_mirror_peer_replayer_snaps_renamed);
@@ -966,6 +1103,98 @@ int PeerReplayer::propagate_snap_renames(
   }
 
   return 0;
+}
+
+// This lists the snapshots.  Once the client has listed them, it keeps their names
+// for weeks, and a lookup also finds one that has been deleted since.
+//
+// The diff base can be gone, then the MDS returns errors.  But its name must not
+// belong to a new snapshot: the client names what is in a snapshot by its path, and
+// the MDS would compare with the new one.
+int PeerReplayer::check_snapshot(const std::string &dir_root,
+                                 const Snapshot &snap,
+                                 const boost::optional<Snapshot> &diff_base) {
+  auto snap_dir = snapshot_dir_path(m_cct, dir_root);
+  ceph_dir_result *dirp = nullptr;
+  int r = ceph_opendir(m_local_mount, snap_dir.c_str(), &dirp);
+  if (r < 0) {
+    derr << ": failed to open local snap directory=" << snap_dir << ": "
+         << cpp_strerror(r) << dendl;
+    return r;
+  }
+  struct dirent de;
+  struct ceph_statx stx;
+  uint64_t snap_id = 0, diff_base_id = 0;
+  while ((r = ceph_readdirplus_r(m_local_mount, dirp, &de, &stx, 0,
+                                 AT_SYMLINK_NOFOLLOW | AT_STATX_DONT_SYNC,
+                                 nullptr)) > 0) {
+    if (snap.first == de.d_name) {
+      snap_id = stx.stx_dev;
+    } else if (diff_base && diff_base->first == de.d_name) {
+      diff_base_id = stx.stx_dev;
+    }
+  }
+  ceph_closedir(m_local_mount, dirp);
+  if (r < 0) {
+    derr << ": failed to read local snap directory=" << snap_dir << ": "
+         << cpp_strerror(r) << dendl;
+    return r;
+  }
+  if (snap_id != snap.second) {
+    derr << ": snapshot=" << snap << " of dir_root=" << dir_root
+         << " has been deleted" << dendl;
+    return -ESTALE;
+  }
+  if (diff_base_id && diff_base_id != diff_base->second) {
+    derr << ": snapshot=" << *diff_base << " of dir_root=" << dir_root
+         << " has been replaced by another one" << dendl;
+    return -ESTALE;
+  }
+  return 0;
+}
+
+// When a snapshot is deleted, the OSDs drop its data, and reads return zeros
+// instead.  So the data that a thread has read is only good if the snapshot has
+// been there after that.  One thread looks for all that are waiting.
+int PeerReplayer::check_current_snapshot(DirRegistry *registry,
+                                         const Snapshot &snap,
+                                         ceph::mono_time since) {
+  std::scoped_lock lock(registry->snap_check_lock);
+  if (registry->snap_seen > since) {
+    return 0;
+  }
+  auto now = ceph::mono_clock::now();
+
+  // This asks the MDS (for something cheap).  With the reply, the client learns
+  // about all changes of the snapshots.  Without any, ours is still there.
+  uint64_t seq = 0;
+  if (registry->live_dir) {
+    char buf[32];
+    int r = ceph_ll_getxattr(m_local_mount, registry->live_dir.get(),
+                             "ceph.dir.pin", buf, sizeof(buf), m_local_perms);
+    if (r < 0 && r != -ENODATA) {
+      derr << ": failed to look for changes of the snapshots of dir_root="
+           << registry->dir_root << ": " << cpp_strerror(r) << dendl;
+      return r;
+    }
+    seq = ceph_ll_snap_seq(m_local_mount, registry->live_dir.get());
+  }
+  if (seq == 0 || seq != registry->snap_seq) {
+    int r = check_snapshot(registry->dir_root, snap, registry->get_diff_base());
+    if (r < 0) {
+      return r;
+    }
+    registry->snap_seq = seq;
+  }
+  registry->snap_seen = now;
+  return 0;
+}
+
+void PeerReplayer::inc_sync_bytes(SnapSyncStat &sync_stat, uint64_t b) {
+  sync_stat.sync_bytes += b;
+  if (m_perf_counters) {
+    m_perf_counters->inc(l_cephfs_mirror_peer_replayer_sync_bytes, b);
+  }
 }
 
 int PeerReplayer::sync_attributes(std::shared_ptr<SyncEntry> &cur_entry,
@@ -1107,6 +1336,8 @@ int PeerReplayer::remote_mkdir(std::shared_ptr<SyncEntry> &cur_entry,
 
 #define NR_IOVECS 4 // # iovecs
 #define IOVEC_SIZE (1024 * 1024) // buffer size for each iovec
+static constexpr auto SNAP_CHECK_INTERVAL = std::chrono::seconds(10);
+
 int FileSyncMechanism::ll_copy_to_remote() {
   // dout(0) << ": 1--->" << cur_entry->epath << dendl;
   uint64_t total_read = 0, total_wrote = 0;
@@ -1176,6 +1407,9 @@ int FileSyncMechanism::ll_copy_to_remote() {
   FhUniquePtr l_fh = create_fh_unique_ptr(replayer->m_local_mount, fh_raw);
   file_worker->state = FileMirrorPool::FileWorker::ThreadState::FILE_OPEN_REMOTE;
 
+  // O_TRUNC is also there for the size and the mtime.  With the old ones, a file
+  // with half of the new data would look like a good copy of the old version, and
+  // that version can come back.  The MDS sets them before we can write.
   struct ceph_statx rstx;
   fh_raw = nullptr;
   inode_raw = nullptr;
@@ -1231,21 +1465,20 @@ int FileSyncMechanism::ll_copy_to_remote() {
     ceph_assert(fh_raw != nullptr);
   }
   FhUniquePtr r_fh = create_fh_unique_ptr(replayer->m_remote_mount, fh_raw);
-  void *ptr = malloc(NR_IOVECS * IOVEC_SIZE);
-  if (!ptr) {
-    derr << ": failed to allocate memory for remote file="
-         << abs_path(registry->dir_root, cur_entry->epath) << dendl;
-    return -ENOMEM;
+  if (!file_worker->buffer) {
+    file_worker->buffer.reset(new char[NR_IOVECS * IOVEC_SIZE]);
   }
+  char *ptr = file_worker->buffer.get();
+  auto last_check = ceph::mono_clock::now();
   struct iovec iov[NR_IOVECS];
   while (true) {
     r = 0;
     file_worker->state = FileMirrorPool::FileWorker::ThreadState::BACKOFF_CHECK2;
     if (replayer->should_backoff(registry, &r)) {
-      break;
+      return r;
     }
     for (int i = 0; i < NR_IOVECS; ++i) {
-      iov[i].iov_base = (char *)ptr + IOVEC_SIZE * i;
+      iov[i].iov_base = ptr + IOVEC_SIZE * i;
       iov[i].iov_len = IOVEC_SIZE;
     }
     file_worker->state = FileMirrorPool::FileWorker::ThreadState::FILE_READ;
@@ -1255,7 +1488,7 @@ int FileSyncMechanism::ll_copy_to_remote() {
            << abs_path(registry->dir_root, cur_entry->epath, fh.m_current.first,
                        replayer->m_cct)
            << ": " << cpp_strerror(r) << dendl;
-      break;
+      return r;
     }
     if (r == 0) {
       break;
@@ -1267,29 +1500,65 @@ int FileSyncMechanism::ll_copy_to_remote() {
       iov[iovs].iov_len = t;
       ++iovs;
     }
+    int len = r;
     file_worker->state = FileMirrorPool::FileWorker::ThreadState::FILE_WRITE;
     r = ceph_ll_writev(replayer->m_remote_mount, r_fh.get(), iov, iovs, -1);
+    if (r >= 0 && r != len) {
+      r = -EIO;
+    }
     if (r < 0) {
       derr << ": failed to write into remote file="
            << abs_path(registry->dir_root, cur_entry->epath) << ": "
            << cpp_strerror(r) << dendl;
-      break;
+      return r;
     }
     total_wrote += r;
     file_worker->bytes_synced = total_wrote;
-  }
-  if (r < 0) {
-    goto free_ptr;
-  }
 
+    // see below, but do not find out only at the end of a big file
+    auto now = ceph::mono_clock::now();
+    if (now - last_check > SNAP_CHECK_INTERVAL) {
+      last_check = now;
+      r = replayer->check_current_snapshot(registry, fh.m_current, now);
+      if (r < 0) {
+        return r;
+      }
+    }
+  }
+  auto read_done = ceph::mono_clock::now();
+
+  // Only the data.  synchronize() waits for the metadata of all files together,
+  // before it takes the snapshot.
   file_worker->state = FileMirrorPool::FileWorker::ThreadState::FILE_FSYNC;
-  r = ceph_ll_fsync(replayer->m_remote_mount, r_fh.get(), 0);
+  r = ceph_ll_fsync(replayer->m_remote_mount, r_fh.get(), 1);
   if (r < 0) {
     derr << ": failed to sync remote file path="
          << abs_path(registry->dir_root, cur_entry->epath) << ": "
          << cpp_strerror(r) << dendl;
-    goto free_ptr;
+    return r;
   }
+
+  // From here on the remote file looks like the local one, and nobody would copy
+  // it again.  Be sure that the data is right.
+  r = replayer->check_current_snapshot(registry, fh.m_current, read_done);
+  if (r < 0) {
+    derr << ": snapshot is gone, not using the data for remote file path="
+         << abs_path(registry->dir_root, cur_entry->epath) << ": "
+         << cpp_strerror(r) << dendl;
+    return r;
+  }
+  r = ll_refresh_cur_stat();
+  if (r < 0) {
+    return r;
+  }
+  if (total_read != cur_entry->stx.stx_size) {
+    derr << ": got " << total_read << " bytes from local file="
+         << abs_path(registry->dir_root, cur_entry->epath, fh.m_current.first,
+                     replayer->m_cct)
+         << " with a size of " << cur_entry->stx.stx_size << dendl;
+    return -EIO;
+  }
+
   file_worker->state = FileMirrorPool::FileWorker::ThreadState::FILE_FTRUNC;
   r = ll_update_remote_stat(true);
   if (r < 0) {
@@ -1297,28 +1566,30 @@ int FileSyncMechanism::ll_copy_to_remote() {
             "entry= "
          << abs_path(registry->dir_root, cur_entry->epath) << ": "
          << cpp_strerror(r) << dendl;
-    goto free_ptr;
+    return r;
   }
-  // if (fh.p_mnt == replayer->m_local_mount && fh.m_current.first == "snap_9") {
-  //   dout(0) << ": --->" << cur_entry->epath
-  //          << ", p_inode=" << cur_entry->fh.ll_info.p_info.inode
-  //          << ", c_inode=" << cur_entry->fh.ll_info.c_info.inode
-  //          << ", r_inode=" << cur_entry->fh.ll_info.r_info.inode
-  //          << ", S_ISDIR(cur_entry->stx.stx_mode)=" << S_ISDIR(cur_entry->stx.stx_mode)
-  //          << ", create_fresh=" << cur_entry->create_fresh()
-  //          << ", purge_remote=" << cur_entry->purge_remote()
-  //          << ", cur_entry->stx.stx_mtime=" << cur_entry->stx.stx_mtime
-  //          << ", cur_entry->pstx.stx_mtime=" << cur_entry->pstx.stx_mtime
-  //          << ", cur_entry->stx.stx_size=" << cur_entry->stx.stx_size
-  //          << ", cur_entry->pstx.stx_size=" << cur_entry->pstx.stx_size
-  //          << ", total_wrote=" << total_wrote
-  //          << dendl;
-  // }
-free_ptr:
-  free(ptr);
-  // dout(0) << ": 2--->" << cur_entry->epath << dendl;
-  return (r < 0 ? r : 0);
+  replayer->inc_sync_bytes(*sync_stat, total_wrote);
+  return 0;
 }
+
+// The attributes come from the listing of the directory.  The client may have got
+// newer ones when it has opened the file.  This does not ask the MDS.
+int FileSyncMechanism::ll_refresh_cur_stat() {
+  int r = ceph_ll_getattr(
+      replayer->m_local_mount, cur_entry->fh.ll_info.c_info.inode.get(),
+      &cur_entry->stx,
+      CEPH_STATX_MODE | CEPH_STATX_UID | CEPH_STATX_GID | CEPH_STATX_SIZE |
+          CEPH_STATX_MTIME,
+      AT_SYMLINK_NOFOLLOW | AT_STATX_DONT_SYNC, replayer->m_local_perms);
+  if (r < 0) {
+    derr << ": failed to gather low level stat of cur snapshot's cur entry= "
+         << abs_path(registry->dir_root, cur_entry->epath, fh.m_current.first,
+                     replayer->m_cct)
+         << ": " << cpp_strerror(r) << dendl;
+  }
+  return r;
+}
+
 int PeerReplayer::copy_to_remote(std::shared_ptr<SyncEntry> &cur_entry,
                                  DirRegistry *registry, const FHandles &fh,
                                  FileMirrorPool::FileWorker *file_worker) {
@@ -1452,14 +1723,13 @@ void PeerReplayer::enqueue_file_transfer(
   if (reset_inode_before_submission) {
     syncm->reset_inode();
   }
-  if (local_batch) {
-    if (local_batch->size() >= local_batch_size) {
+  if (enable_local_batching && local_batch) {
+    // do not collect files while the threads that copy them have nothing to do
+    local_batch->push(syncm);
+    if (local_batch->size() >= local_batch_size || file_mirror_pool.is_hungry()) {
       file_mirror_pool.sync_file_data(local_batch,
                                       registry->get_file_sync_queue_idx());
     }
-  }
-  if (enable_local_batching) {
-    local_batch->push(syncm);
     return;
   }
   file_mirror_pool.sync_file_data(syncm, registry->get_file_sync_queue_idx());
@@ -1497,38 +1767,6 @@ int SyncMechanism::ll_unlink_cur_file_entry() {
   return 0;
 }
 
-int SyncMechanism::ll_unlink_cur_dir_entry() {
-  int r = replayer->ll_reduce_gap(replayer->m_remote_mount,
-                                  cur_entry->fh.ll_info.r_info,
-                                  replayer->m_remote_perms);
-  if (r < 0) {
-    derr << ": failed to reduce gap for remote cur entry="
-         << abs_path(registry->dir_root, cur_entry->epath) << ": "
-         << cpp_strerror(r) << dendl;
-    return r;
-  }
-  if (!replayer->turn_off_assert) {
-    ceph_assert(cur_entry->fh.ll_info.r_info.parent != nullptr);
-    ceph_assert(cur_entry->fh.ll_info.r_info.parent->inode != nullptr);
-    ceph_assert(!cur_entry->fh.ll_info.r_info.gap);
-  }
-  r = ceph_ll_rmdir(replayer->m_remote_mount,
-                        cur_entry->fh.ll_info.r_info.parent->inode.get(),
-                        cur_entry->fh.ll_info.r_info.path.c_str(),
-                        replayer->m_remote_perms);
-  if (r < 0 && r != -ENOENT) {
-    return r;
-  }
-  cur_entry->fh.ll_info.r_info.inode = nullptr;
-  if (fh.p_mnt == replayer->m_remote_mount) {
-    cur_entry->fh.ll_info.p_info.inode = nullptr;
-  }
-  // dout(0) << ": --->" << cur_entry->epath << dendl;
-  local_stat->inc_dir_deleted_count(sync_stat->current_stat,
-                                    replayer->stat_flush_counter_gap);
-  return 0;
-}
-
 int SyncMechanism::ll_remote_file_op() {
   struct ceph_statx& cstx = cur_entry->stx;
   struct ceph_statx& pstx = cur_entry->pstx;
@@ -1539,7 +1777,8 @@ int SyncMechanism::ll_remote_file_op() {
   // }
   bool need_data_sync =
       cur_entry->create_fresh() || cur_entry->purge_remote() ||
-      (cstx.stx_mtime != pstx.stx_mtime) || (cstx.stx_size != pstx.stx_size);
+      (cstx.stx_mtime != pstx.stx_mtime) || (cstx.stx_size != pstx.stx_size) ||
+      ll_may_be_replaced_file();
 
   dout(10) << ": dir_root=" << registry->dir_root
            << ", epath=" << cur_entry->epath
@@ -1553,13 +1792,6 @@ int SyncMechanism::ll_remote_file_op() {
       replayer->enqueue_file_transfer(syncm, registry, sync_stat, local_batch);
       return 0;
     } else if (S_ISLNK(cstx.stx_mode)) {
-      r = ll_unlink_cur_file_entry();
-      if (r < 0) {
-        derr << "failed to do low level unlink of remote symlink cur entry="
-             << abs_path(registry->dir_root, cur_entry->epath) << ": "
-             << cpp_strerror(r) << dendl;
-        return r;
-      }
       char *target = (char *)alloca(cstx.stx_size + 1);
       if (!replayer->turn_off_assert) {
         ceph_assert(cur_entry->fh.ll_info.c_info.inode != nullptr);
@@ -1575,34 +1807,50 @@ int SyncMechanism::ll_remote_file_op() {
              << ": " << cpp_strerror(r) << dendl;
         return r;
       }
-      if (!replayer->turn_off_assert) {
-        ceph_assert(cur_entry->fh.ll_info.r_info.parent != nullptr);
-        ceph_assert(cur_entry->fh.ll_info.r_info.parent->inode != nullptr);
-        ceph_assert(!cur_entry->fh.ll_info.r_info.gap);
-      }
+      target[r] = '\0';
+
+      // A symlink cannot be changed.  Remove the old one, if there is one.
+      bool may_exist = !cur_entry->create_fresh();
       struct ceph_statx rstx;
       InodeRawPtr link_raw = nullptr;
-      target[cstx.stx_size] = '\0';
-      r = ceph_ll_symlink(replayer->m_remote_mount,
-                          cur_entry->fh.ll_info.r_info.parent->inode.get(),
-                          cur_entry->fh.ll_info.r_info.path.c_str(), target,
-                          &link_raw, &rstx, 0, replayer->sync_flags,
-                          replayer->m_remote_perms);
-
-      if (r < 0 && r != -EEXIST) {
+      while (true) {
+        r = may_exist ? ll_unlink_cur_file_entry()
+                      : replayer->ll_reduce_gap(replayer->m_remote_mount,
+                                                cur_entry->fh.ll_info.r_info,
+                                                replayer->m_remote_perms);
+        if (r < 0) {
+          derr << "failed to do low level unlink of remote symlink cur entry="
+               << abs_path(registry->dir_root, cur_entry->epath) << ": "
+               << cpp_strerror(r) << dendl;
+          return r;
+        }
+        if (!replayer->turn_off_assert) {
+          ceph_assert(cur_entry->fh.ll_info.r_info.parent != nullptr);
+          ceph_assert(cur_entry->fh.ll_info.r_info.parent->inode != nullptr);
+          ceph_assert(!cur_entry->fh.ll_info.r_info.gap);
+        }
+        r = ceph_ll_symlink(replayer->m_remote_mount,
+                            cur_entry->fh.ll_info.r_info.parent->inode.get(),
+                            cur_entry->fh.ll_info.r_info.path.c_str(), target,
+                            &link_raw, &rstx, 0, replayer->sync_flags,
+                            replayer->m_remote_perms);
+        if (r == -EEXIST && !may_exist) {
+          may_exist = true;
+          continue;
+        }
+        break;
+      }
+      if (r < 0) {
         derr << ": failed to do low level symlink on remote cur entry="
              << abs_path(registry->dir_root, cur_entry->epath) << ": "
              << cpp_strerror(r) << dendl;
         return r;
-      } else if (r == -EEXIST) {
-        cur_entry->fh.ll_info.r_info.inode = nullptr; // need to check
-      } else {
-        if (!replayer->turn_off_assert) {
-          ceph_assert(link_raw != nullptr);
-        }
-        cur_entry->fh.ll_info.r_info.inode =
-            create_inode_shared_ptr(replayer->m_remote_mount, link_raw);
       }
+      if (!replayer->turn_off_assert) {
+        ceph_assert(link_raw != nullptr);
+      }
+      cur_entry->fh.ll_info.r_info.inode =
+          create_inode_shared_ptr(replayer->m_remote_mount, link_raw);
       cur_entry->change_mask |= PeerReplayer::SyncEntry::CREATE_FRESH;
       sync_stat->current_stat.inc_symlink_synced_count();
     } else {
@@ -1698,89 +1946,70 @@ int PeerReplayer::remote_file_op(std::shared_ptr<SyncEntry> &cur_entry,
   return 0;
 }
 
-int SyncMechanism::ll_cleanup_remote_entry() {
-  // dout(0) << ": --->" << cur_entry->epath << dendl;
+// Deletes a file, or starts to delete a directory.  In the second case *pending
+// is set, and the last child that goes also removes the directory.
+int LL_DeleteMechanism::delete_entry(bool *pending) {
+  *pending = false;
+  int r = 0;
+  if (replayer->should_backoff(registry, &r)) {
+    return r;
+  }
   if (!replayer->turn_off_assert) {
     ceph_assert(cur_entry->fh.ll_info.r_info.parent != nullptr);
     ceph_assert(cur_entry->fh.ll_info.r_info.parent->inode != nullptr);
   }
-  int r = 0;
+  int unlink_r = 0;
   if (cur_entry->prev_d_type != DT_DIR) {
-    r = ll_unlink_cur_file_entry();
-    if (r == 0) {
+    unlink_r = ll_unlink_cur_file_entry();
+    if (unlink_r == 0) {
       return 0;
     }
-    r = ll_populate_remote_inode();
-    if (r < 0 && r != -ENOENT) {
-      derr << ": failed to populate low level inode of remote cur entry="
-           << abs_path(registry->dir_root, cur_entry->epath) << ": "
-           << cpp_strerror(r) << dendl;
-      return r;
-    } else if (r == -ENOENT) {
-      return 0;
-    }
-    if (!replayer->turn_off_assert) {
-      ceph_assert(cur_entry->fh.ll_info.r_info.inode != nullptr);
-      ceph_assert(!cur_entry->fh.ll_info.r_info.gap);
-    }
-    r = replayer->ll_open_dirp(replayer->m_remote_mount,
-                               cur_entry->fh.ll_info.r_info.inode,
-                               cur_entry->udirp, replayer->m_remote_perms);
-    if (r < 0 && r != -ENOENT) {
-      derr << ": failed to open low level inode of remote cur entry="
-           << abs_path(registry->dir_root, cur_entry->epath) << ": "
-           << cpp_strerror(r) << dendl;
-      return r;
-    } else if (r == -ENOENT) {
-      return 0;
-    }
-  } else {
-    r = ll_populate_remote_inode();
-    if (r == -ENOENT) {
-      return 0;
-    } else if (r < 0) {
-      r = ll_unlink_cur_file_entry();
-      if (r < 0) {
-        derr << "failed to do low level unlink of remote cur entry="
-             << abs_path(registry->dir_root, cur_entry->epath) << ": "
-             << cpp_strerror(r) << dendl;
-        return r;
-      }
-      return 0;
-    }
-    if (!replayer->turn_off_assert) {
-      ceph_assert(cur_entry->fh.ll_info.r_info.inode != nullptr);
-      ceph_assert(!cur_entry->fh.ll_info.r_info.gap);
-    }
-    r = replayer->ll_open_dirp(replayer->m_remote_mount,
-                               cur_entry->fh.ll_info.r_info.inode,
-                               cur_entry->udirp, replayer->m_remote_perms);
-    if (r == -ENOENT) {
-      return 0;
-    } else if (r < 0) {
-      r = ll_unlink_cur_file_entry();
-      if (r < 0) {
-        derr << "failed to do low level unlink of remote cur entry="
-             << abs_path(registry->dir_root, cur_entry->epath) << ": "
-             << cpp_strerror(r) << dendl;
-        return r;
-      }
-      return 0;
-    }
+    // is it a directory?
   }
+  r = ll_populate_remote_inode();
+  if (r == 0) {
+    if (!replayer->turn_off_assert) {
+      ceph_assert(cur_entry->fh.ll_info.r_info.inode != nullptr);
+      ceph_assert(!cur_entry->fh.ll_info.r_info.gap);
+    }
+    r = replayer->ll_open_dirp(replayer->m_remote_mount,
+                               cur_entry->fh.ll_info.r_info.inode,
+                               cur_entry->udirp, replayer->m_remote_perms);
+  }
+  if (r == -ENOENT) {
+    return 0;
+  }
+  if (r == -ENOTDIR || r == -ELOOP) {
+    r = unlink_r < 0 ? unlink_r : ll_unlink_cur_file_entry();
+  }
+  if (r < 0) {
+    derr << ": failed to delete remote cur entry="
+         << abs_path(registry->dir_root, cur_entry->epath) << ": "
+         << cpp_strerror(r) << dendl;
+    return r;
+  }
+  if (cur_entry->udirp == nullptr) {
+    return 0; // it was a file
+  }
+
+  *pending = true;
+  auto node = std::make_shared<PeerReplayer::DeleteNode>(
+      parent, cur_entry->epath, cur_entry->fh.ll_info.r_info, std::move(then));
   struct dirent de;
   struct ceph_statx rstx;
   while (true) {
     if (replayer->should_backoff(registry, &r)) {
-      return r;
+      break;
     }
     InodeRawPtr r_inode_raw = nullptr;
-    r = ceph_readdirplus_r(replayer->m_remote_mount, cur_entry->udirp.get(),
-                           &de, &rstx, 0, replayer->sync_flags, &r_inode_raw);
+    r = ceph_readdirplus_r(
+        replayer->m_remote_mount, cur_entry->udirp.get(), &de, &rstx, 0,
+        AT_SYMLINK_NOFOLLOW | AT_STATX_DONT_SYNC, &r_inode_raw);
     if (r < 0) {
       derr << ": failed to read remote cur entry="
-           << abs_path(registry->dir_root, cur_entry->epath) << dendl;
-      return r;
+           << abs_path(registry->dir_root, cur_entry->epath) << ": "
+           << cpp_strerror(r) << dendl;
+      break;
     }
     if (r == 0) {
       break;
@@ -1800,21 +2029,62 @@ int SyncMechanism::ll_cleanup_remote_entry() {
     }
     d_entry->fh.ll_info.r_info.inode =
         create_inode_shared_ptr(replayer->m_remote_mount, r_inode_raw);
-    SyncMechanism *syncm =
+    ++node->pending;
+    registry->sync_pool->sync_anyway(
         new LL_DeleteMechanism(replayer->m_local_mount, std::move(d_entry),
-                               registry, sync_stat, fh, replayer);
-    registry->sync_pool->sync_direct(syncm, local_stat, local_batch);
+                               registry, sync_stat, fh, replayer, node),
+        local_stat, local_batch);
   }
-
-  r = ll_unlink_cur_dir_entry();
+  cur_entry->udirp = nullptr;
   if (r < 0) {
-    derr << "failed to do low level unlink of remote dir cur entry="
-         << abs_path(registry->dir_root, cur_entry->epath) << ": "
-         << cpp_strerror(r) << dendl;
-    return r;
+    node->failed = true;
   }
-  return 0;
+  put_node(std::move(node)); // the listing is done
+  return r < 0 ? r : 0;
 }
+
+// A child of the directory is gone, or cannot be deleted.
+void LL_DeleteMechanism::put_node(
+    std::shared_ptr<PeerReplayer::DeleteNode> node) {
+  while (node && --node->pending == 0) {
+    if (!node->failed) {
+      int r = ceph_ll_rmdir(replayer->m_remote_mount,
+                            node->r_info.parent->inode.get(),
+                            node->r_info.path.c_str(),
+                            replayer->m_remote_perms);
+      if (r < 0 && r != -ENOENT) {
+        derr << "failed to do low level rmdir of remote cur entry="
+             << abs_path(registry->dir_root, node->epath) << ": "
+             << cpp_strerror(r) << dendl;
+        registry->set_failed(r);
+        node->failed = true;
+      } else {
+        local_stat->inc_dir_deleted_count(sync_stat->current_stat,
+                                          replayer->stat_flush_counter_gap);
+        run_next(node->then);
+      }
+    }
+    if (node->failed && node->parent) {
+      node->parent->failed = true;
+    }
+    auto next = node->parent;
+    node = std::move(next);
+  }
+}
+
+void LL_DeleteMechanism::run_next(std::unique_ptr<SyncMechanism> &next) {
+  if (next) {
+    registry->sync_pool->sync_anyway(next.release(), local_stat, local_batch);
+  }
+}
+
+PeerReplayer::DeleteNode::DeleteNode(
+    const std::shared_ptr<DeleteNode> &parent, const std::string &epath,
+    const FHandles::LL_Fhandle_Info::InodeInfo &r_info,
+    std::unique_ptr<SyncMechanism> &&then)
+    : parent(parent), epath(epath), r_info(r_info), then(std::move(then)) {}
+
+PeerReplayer::DeleteNode::~DeleteNode() {}
 
 int PeerReplayer::cleanup_remote_entry(const std::string &epath,
                                        DirRegistry *registry,
@@ -2039,20 +2309,46 @@ int SyncMechanism::ll_propagate_deleted_entries(int &cache_size) {
     ceph_assert(cur_entry->fh.ll_info.c_info.inode != nullptr);
     ceph_assert(!cur_entry->fh.ll_info.p_info.gap);
     ceph_assert(!cur_entry->fh.ll_info.c_info.gap);
+    ceph_assert(cur_entry->udirp != nullptr);
   }
   int r = 0;
   DirUniquePtr udirp;
   r = replayer->ll_open_dirp(fh.p_mnt, cur_entry->fh.ll_info.p_info.inode,
                              udirp, fh.ll_info.p_perms);
   if (r < 0) {
-    if (r == -ELOOP || r == -ENOTDIR || r == -ENOENT) {
-      return 0;
-    }
+    // it was a directory when we have looked at it
+    derr << ": failed to open dir of diff base's cur entry="
+         << abs_path(registry->dir_root, cur_entry->epath) << ": "
+         << cpp_strerror(r) << dendl;
     return r;
   }
 
+  // First the names that the current snapshot has.  This is one listing instead of
+  // a lookup for every entry of the diff base, and ll_go_next() can then read the
+  // directory from the cache of the client.
   struct dirent de;
-  struct ceph_statx pstx, cstx;
+  std::unordered_set<std::string> names;
+  while (true) {
+    if (replayer->should_backoff(registry, &r)) {
+      return r;
+    }
+    r = ceph_readdir_r(replayer->m_local_mount, cur_entry->udirp.get(), &de);
+    if (r < 0) {
+      derr << ": failed to read dir of local current snapshot's cur entry="
+           << abs_path(registry->dir_root, cur_entry->epath, fh.m_current.first,
+                       replayer->m_cct)
+           << ": " << cpp_strerror(r) << dendl;
+      return r;
+    }
+    if (r == 0) {
+      break;
+    }
+    names.emplace(de.d_name);
+  }
+  ceph_rewinddir(replayer->m_local_mount, cur_entry->udirp.get());
+
+  struct ceph_statx pstx;
+  cur_entry->cache_map_complete = true;
   while (true) {
     if (replayer->should_backoff(registry, &r)) {
       return r;
@@ -2065,7 +2361,7 @@ int SyncMechanism::ll_propagate_deleted_entries(int &cache_size) {
     InodeRawPtr p_inode_raw = nullptr;
     r = ceph_readdirplus_r(
         fh.p_mnt, udirp.get(), &de, &pstx, extra_flags | CEPH_STATX_MODE,
-        replayer->sync_flags, &p_inode_raw);
+        replayer->get_sync_flags(fh.p_mnt), &p_inode_raw);
     if (r < 0) {
       derr << ": failed to read dir of diff base's cur entry="
            << (fh.p_mnt == replayer->m_remote_mount
@@ -2087,35 +2383,12 @@ int SyncMechanism::ll_propagate_deleted_entries(int &cache_size) {
       ceph_assert(p_inode_raw != nullptr);
     }
     InodeSharedPtr p_inode = create_inode_shared_ptr(fh.p_mnt, p_inode_raw);
-    std::string epath = std::move(entry_path(cur_entry->epath, d_name));
-    InodeSharedPtr c_inode = nullptr;
-    r = replayer->ll_open_inode(
-        replayer->m_local_mount, cur_entry->fh.ll_info.c_info.inode, d_name,
-        c_inode, cstx, extra_flags | CEPH_STATX_MODE, replayer->m_local_perms);
-    if (r < 0 && r != -ENOENT) {
-      derr << ": failed to do low level openning of cur snapshot's cur entry="
-           << abs_path(registry->dir_root, epath, fh.m_current.first,
-                       replayer->m_cct)
-           << ": " << cpp_strerror(r) << dendl;
-      return r;
-    }
-    bool purge_remote = true;
-    bool entry_present = false;
-    if (r == 0) {
-      entry_present = true;
-      if ((pstx.stx_mode & S_IFMT) == (cstx.stx_mode & S_IFMT)) {
-        dout(5) << ": mode matches for entry=" << d_name << dendl;
-        purge_remote = false;
-      } else {
-        dout(5) << ": mode mismatch for entry=" << d_name << dendl;
-      }
-    } else {
+    if (!names.count(d_name)) {
       dout(5) << ": entry=" << d_name << " missing in current snapshot"
               << dendl;
-    }
-    if (purge_remote && !entry_present) {
       std::shared_ptr<PeerReplayer::SyncEntry> d_entry =
-          std::make_shared<PeerReplayer::SyncEntry>(std::move(epath));
+          std::make_shared<PeerReplayer::SyncEntry>(
+              std::move(entry_path(cur_entry->epath, d_name)));
       d_entry->rollout(cur_entry->fh, d_name, replayer);
       d_entry->prev_d_type = (int)de.d_type;
       d_entry->fh.ll_info.p_info.inode = std::move(p_inode);
@@ -2127,9 +2400,40 @@ int SyncMechanism::ll_propagate_deleted_entries(int &cache_size) {
       cur_entry->cache_map[d_name] =
           PeerReplayer::CacheInfo(std::move(p_inode), pstx);
       ++cache_size;
+    } else {
+      cur_entry->cache_map_complete = false;
     }
   }
   return 0;
+}
+
+// After a failed sync, files are compared with the remote side by size and mtime, to
+// not copy them again.  But the remote file can still be the one that the previous
+// snapshot had with this name: another file, which happens to have the same size and
+// mtime, e.g. because both come from archives that set it.  The same for symlinks.
+bool SyncMechanism::ll_may_be_replaced_file() {
+  if (!cur_entry->replaced() || S_ISDIR(cur_entry->stx.stx_mode) ||
+      fh.p_mnt != replayer->m_remote_mount ||
+      registry->snapdiff_fh.ll_info.p_info.inode == nullptr) {
+    return false;
+  }
+  auto prev = registry->snapdiff_fh.ll_info.p_info;
+  prev.inode = nullptr;
+  prev.path = cur_entry->epath;
+  prev.gap = true;
+  struct ceph_statx pstx;
+  int r = replayer->ll_open_inode(
+      replayer->m_local_mount, prev, pstx,
+      CEPH_STATX_MODE | CEPH_STATX_SIZE | CEPH_STATX_MTIME,
+      replayer->m_local_perms);
+  if (r == -ENOENT || r == -ENOTDIR) {
+    return false;
+  }
+  return r < 0 || ((pstx.stx_mode & S_IFMT) ==
+                       (cur_entry->stx.stx_mode & S_IFMT) &&
+                   pstx.stx_ino != cur_entry->stx.stx_ino &&
+                   pstx.stx_size == cur_entry->stx.stx_size &&
+                   pstx.stx_mtime == cur_entry->stx.stx_mtime);
 }
 
 int PeerReplayer::propagate_deleted_entries(
@@ -2256,7 +2560,7 @@ int PeerReplayer::ll_open_inode(MountRef mnt, InodeSharedPtr &parent,
 
   InodeRawPtr inode = nullptr;
   int r = ceph_ll_lookup(mnt, parent.get(), dir_path.c_str(), &inode, &stx,
-                         want, sync_flags, perms);
+                         want, get_sync_flags(mnt), perms);
   if (r < 0) {
     inode = nullptr;
     inode_shared = nullptr;
@@ -2279,7 +2583,7 @@ int PeerReplayer::ll_reduce_gap(MountRef mnt,
   if (!info.gap) {
     return 0;
   }
-  std::string& dir_path = info.path;
+  const std::string dir_path = info.path;
   struct ceph_statx stx;
   int i, j;
   for(j = 0; j < dir_path.size() && dir_path[j] == '/'; ++j);
@@ -2297,7 +2601,8 @@ int PeerReplayer::ll_reduce_gap(MountRef mnt,
     int r = ceph_ll_lookup(mnt, info.parent->inode.get(), dir_name.c_str(),
                            &inode, &stx, 0, sync_flags, perms);
     if (r < 0) {
-      inode = nullptr;
+      // parent and path must fit together, also after an error
+      info.path = dir_path.substr(i);
       return r;
     }
     if (!turn_off_assert) {
@@ -2317,7 +2622,13 @@ int PeerReplayer::ll_open_inode(MountRef mnt,
   int r = ll_reduce_gap(mnt, info, perms);
   if (r < 0) {
     info.inode = nullptr;
-    derr << ": failed to reduce gap for " << info.path << dendl;
+    if (r == -ENOENT || r == -ENOTDIR) {
+      // a directory above it does not exist there
+      dout(10) << ": no " << info.path << dendl;
+    } else {
+      derr << ": failed to reduce gap for " << info.path << ": "
+           << cpp_strerror(r) << dendl;
+    }
     return r;
   }
   r = ll_open_inode(mnt, info.parent->inode, info.path, info.inode, stx, want,
@@ -2388,6 +2699,10 @@ int PeerReplayer::ll_pre_sync_check_and_open_registry_inodes(
   if (prev) {
     dout(20) << ": dir_root=" << dir_root << ", prev=" << prev << dendl;
   }
+  int r = check_snapshot(dir_root, current);
+  if (r < 0) {
+    return r;
+  }
   std::size_t pos = dir_root.find_first_not_of('/');
   std::string cur_path = (pos == std::string::npos ? "." : dir_root.substr(pos));
   auto cur_snap_path = snapshot_path(m_cct, cur_path, current.first);
@@ -2398,8 +2713,8 @@ int PeerReplayer::ll_pre_sync_check_and_open_registry_inodes(
   registry->remotediff_fh.ll_info.c_info.path = cur_snap_path;
   registry->remotediff_fh.ll_info.c_info.inode = nullptr;
   registry->remotediff_fh.ll_info.c_info.gap = true;
-  int r = ll_open_inode(m_local_mount, registry->remotediff_fh.ll_info.c_info,
-                        stx, 0, m_local_perms);
+  r = ll_open_inode(m_local_mount, registry->remotediff_fh.ll_info.c_info,
+                    stx, 0, m_local_perms);
 
   if (r < 0) {
     derr << ": error occurred while doing low level opening of local inode of "
@@ -2407,6 +2722,9 @@ int PeerReplayer::ll_pre_sync_check_and_open_registry_inodes(
          << cur_snap_path << ": " << cpp_strerror(r) << dendl;
     return r;
   }
+  // the ancestors are: ..., the live directory, .snap
+  registry->live_dir = registry->remotediff_fh.ll_info.c_info.parent->link->inode;
+  registry->snap_seq = 0;
   registry->snapdiff_fh.ll_info.c_info = registry->remotediff_fh.ll_info.c_info;
   registry->snapdiff_fh.m_current = current;
   registry->remotediff_fh.m_current = current;
@@ -2419,9 +2737,13 @@ int PeerReplayer::ll_pre_sync_check_and_open_registry_inodes(
     registry->snapdiff_fh.ll_info.p_info.path = prev_snap_path;
     registry->snapdiff_fh.ll_info.p_info.inode = nullptr;
     registry->snapdiff_fh.ll_info.p_info.gap = true;
-    r = ll_open_inode(m_local_mount, registry->snapdiff_fh.ll_info.p_info, stx,
-                      0, m_local_perms);
+    r = check_snapshot(dir_root, *prev);
+    if (r == 0) {
+      r = ll_open_inode(m_local_mount, registry->snapdiff_fh.ll_info.p_info,
+                        stx, 0, m_local_perms);
+    }
     if (r < 0) {
+      // compare with the remote side then
       derr << ": error occurred while doing low level opening of local inode "
               "of dir="
            << prev_snap_path << " : " << cpp_strerror(r) << dendl;
@@ -2549,14 +2871,21 @@ int PeerReplayer::sync_perms(const std::string& path) {
   int r = 0;
   struct ceph_statx tstx;
 
+  // This is the live directory, so the client must have a look (no DONT_SYNC).
   r = ceph_statx(m_local_mount, path.c_str(), &tstx, CEPH_STATX_MODE,
-		 sync_flags);
+		 AT_SYMLINK_NOFOLLOW);
   if (r < 0) {
     derr << ": failed to fetch stat for local path: "
 	 << cpp_strerror(r) << dendl;
     return r;
   }
-  r = ceph_chmod(m_remote_mount, path.c_str(), tstx.stx_mode);
+  struct ceph_statx rstx;
+  r = ceph_statx(m_remote_mount, path.c_str(), &rstx, CEPH_STATX_MODE,
+		 AT_SYMLINK_NOFOLLOW);
+  if (r == 0 && rstx.stx_mode == tstx.stx_mode) {
+    return 0;
+  }
+  r = ceph_chmod(m_remote_mount, path.c_str(), tstx.stx_mode & ~S_IFMT);
   if (r < 0) {
     derr << ": failed to set mode for remote path: "
 	 << cpp_strerror(r) << dendl;
@@ -2565,16 +2894,19 @@ int PeerReplayer::sync_perms(const std::string& path) {
   return 0;
 }
 
+void PeerReplayer::DirSyncPool::start_scanner() {
+  auto dir_scanner = new DirScanner();
+  dir_scanner->stop_called = false;
+  dir_scanner->active = true;
+  dir_scanner->worker = std::thread(&DirSyncPool::run, this, dir_scanner);
+  dir_scanners.push_back(dir_scanner);
+}
+
 void PeerReplayer::DirSyncPool::activate() {
-  {
-    std::scoped_lock lock(mtx);
-    active = true;
-  }
+  std::scoped_lock lock(mtx);
+  active = true;
   for (int i = 0; i < num_threads; ++i) {
-    dir_scanners.emplace_back(new DirScanner());
-    dir_scanners[i]->stop_called = false;
-    dir_scanners[i]->active = true;
-    dir_scanners[i]->worker = std::thread(&DirSyncPool::run, this, dir_scanners[i]);
+    start_scanner();
   }
 }
 
@@ -2591,15 +2923,32 @@ void PeerReplayer::DirSyncPool::drain_queue() {
   pick_cv.notify_all();
 }
 
+// This can wait for room in the queue of the file pool, so do not hold the lock.
+void PeerReplayer::DirSyncPool::hand_over_batch(
+    DirScanner *dir_scanner, std::unique_lock<std::mutex> &lock) {
+  if (dir_scanner->local_batch.empty()) {
+    return;
+  }
+  std::queue<FileSyncMechanism *> batch;
+  std::swap(batch, dir_scanner->local_batch);
+  ++handing_over;
+  lock.unlock();
+  replayer->file_mirror_pool.sync_file_data(&batch,
+                                            registry->get_file_sync_queue_idx());
+  lock.lock();
+  if (--handing_over == 0) {
+    hand_over_cv.notify_all();
+  }
+}
+
+// The scan is done.  After this, the file pool has all files.
 void PeerReplayer::DirSyncPool::sync_finish() {
   std::unique_lock<std::mutex> lock(mtx);
-  active = false;
+  active = false; // so dir_scanners does not change any more
   for (auto &dir_scanner : dir_scanners) {
-    if (!dir_scanner->local_batch.empty()) {
-      replayer->file_mirror_pool.sync_file_data(
-          &dir_scanner->local_batch, registry->get_file_sync_queue_idx());
-    }
+    hand_over_batch(dir_scanner, lock);
   }
+  hand_over_cv.wait(lock, [this] { return handing_over == 0; });
 
   lock.unlock();
   pick_cv.notify_all();
@@ -2635,10 +2984,15 @@ void PeerReplayer::DirSyncPool::run(DirScanner *dir_scanner) {
     SyncMechanism *task;
     {
       std::unique_lock<std::mutex> lock(mtx);
+      if (sync_queue.empty() || dir_scanner->stop_called) {
+        // nothing to scan for now, do not keep the files until it is all done
+        hand_over_batch(dir_scanner, lock);
+      }
       pick_cv.wait(lock, [this, &dir_scanner] {
         return (dir_scanner->stop_called || !sync_queue.empty());
       });
       if (dir_scanner->stop_called) {
+        // there may be fewer threads now, but the sync goes on
         dir_scanner->active = false;
         dir_scanner->local_stat.flush(sync_stat->current_stat);
         break;
@@ -2656,7 +3010,7 @@ void PeerReplayer::DirSyncPool::run(DirScanner *dir_scanner) {
 bool PeerReplayer::DirSyncPool::_try_sync(SyncMechanism *task) {
   {
     std::unique_lock<std::mutex> lock(mtx);
-    if (sync_queue.size() >= qlimit) {
+    if ((int)sync_queue.size() >= qlimit) {
       return false;
     }
     task->sync_in_flight();
@@ -2668,11 +3022,8 @@ bool PeerReplayer::DirSyncPool::_try_sync(SyncMechanism *task) {
 }
 
 bool PeerReplayer::DirSyncPool::try_sync(SyncMechanism *task) {
-  bool success = false;
-  if (sync_queue.size() < qlimit) {
-    success = _try_sync(task);
-  }
-  return success;
+  // queued is only a hint here, _try_sync() looks again with the lock
+  return queued < qlimit && _try_sync(task);
 }
 
 void PeerReplayer::DirSyncPool::sync_anyway(
@@ -2693,68 +3044,44 @@ void PeerReplayer::DirSyncPool::sync_direct(
 }
 
 void PeerReplayer::DirSyncPool::update_state(int thread_count) {
-  std::unique_lock<std::mutex> lock(mtx);
-  if (!active) {
-    return;
-  }
-  if (thread_count == num_threads) {
-    return;
-  }
-
-  if (thread_count < num_threads) {
-    for (int i = thread_count; i < num_threads; ++i) {
-      dir_scanners[i]->stop_called = true;
-      dout(0) << ": Lazy shutdown of thread no " << i
-              << " from directory scanning threadpool for " << epath << dendl;
+  std::vector<DirScanner *> finished;
+  {
+    std::scoped_lock lock(mtx);
+    if (!active || thread_count == num_threads) {
+      return;
     }
-    num_threads = thread_count;
-    lock.unlock();
-    pick_cv.notify_all();
-  } else {
-    int i;
-    for (i = num_threads; i < dir_scanners.size() && num_threads < thread_count;
-         ++i) {
-      if (dir_scanners[i]->active) {
-        swap(dir_scanners[i], dir_scanners[num_threads]);
-        dir_scanners[num_threads++]->stop_called = false;
-        dout(0) << ": Reactivating thread no " << i
-                << " of directory scanning threadpool for " << epath << dendl;
+    dout(0) << ": updating number of threads in directory scanner threadpool "
+               "for directory="
+            << epath << " from " << num_threads << " to " << thread_count
+            << dendl;
+    // A thread that has to stop finishes its task first.  Until then it stays at
+    // the end of the list, and works on if it is needed again.
+    while (num_threads > thread_count) {
+      dir_scanners[--num_threads]->stop_called = true;
+    }
+    for (auto it = dir_scanners.begin() + num_threads;
+         it != dir_scanners.end();) {
+      if ((*it)->active) {
+        ++it;
+      } else {
+        finished.push_back(*it);
+        it = dir_scanners.erase(it);
       }
     }
-    for (i = (int)dir_scanners.size() - 1; i >= num_threads; --i) {
-      if (num_threads == thread_count && dir_scanners[i]->active) {
-        break;
+    while (num_threads < thread_count) {
+      if (num_threads == (int)dir_scanners.size()) {
+        start_scanner();
+      } else {
+        dir_scanners[num_threads]->stop_called = false;
       }
+      ++num_threads;
     }
-    lock.unlock();
-    pick_cv.notify_all();
-    if (i < num_threads) {
-      for (i = (int)dir_scanners.size() - 1; i >= num_threads; --i) {
-        dir_scanners[i]->join();
-        dout(0) << ": Force shutdown of already lazy shut thread having "
-                   "thread no "
-                << i << " from directory scanning threadpool for " << epath
-                << dendl;
-        delete dir_scanners[i];
-        dir_scanners[i] = nullptr;
-        dir_scanners.pop_back();
-      }
-    }
-
-    for (i = num_threads; i < thread_count; ++i) {
-      dir_scanners.emplace_back(new DirScanner());
-      dir_scanners[i]->stop_called = false;
-      dir_scanners[i]->active = true;
-      dir_scanners[i]->worker =
-          std::thread(&DirSyncPool::run, this, dir_scanners[i]);
-      dout(0) << ": Creating thread no " << i
-              << " in directory scanning threadpool for " << epath << dendl;
-    }
-    num_threads = thread_count;
   }
-  dout(0) << ": updating number of threads in directory scanner threadpool for "
-             "directory="
-          << epath << " to" << thread_count << dendl;
+  pick_cv.notify_all();
+  for (auto &dir_scanner : finished) {
+    dir_scanner->join();
+    delete dir_scanner;
+  }
 }
 
 void PeerReplayer::DirSyncPool::update_qlimit(int _qlimit) {
@@ -2978,7 +3305,8 @@ int SyncMechanism::ll_populate_prev_stat_and_prev_inode() {
       ceph_assert(!cur_entry->fh.ll_info.p_info.gap);
     }
     r = ceph_ll_getattr(fh.p_mnt, cur_entry->fh.ll_info.p_info.inode.get(),
-                        &cur_entry->pstx, mask, replayer->sync_flags,
+                        &cur_entry->pstx, mask,
+                        replayer->get_sync_flags(fh.p_mnt),
                         fh.ll_info.p_perms);
     if (r < 0 && r != -ENOENT) {
       derr << ": failed to gather low level stat of diff base's cur entry= "
@@ -3040,19 +3368,29 @@ int SyncMechanism::populate_change_mask(const PeerReplayer::FHandles &fh) {
 }
 
 void LL_DeleteMechanism::finish(int r) {
-  if (r < 0) {
-    goto notify_finish;
+  if (r >= 0) {
+    bool pending = false;
+    r = delete_entry(&pending);
+    if (r < 0) {
+      registry->set_failed(r);
+    }
+    if (!pending) {
+      if (r == 0) {
+        run_next(then);
+      } else if (parent) {
+        parent->failed = true;
+      }
+      put_node(parent);
+    }
+  } else {
+    registry->set_failed(-ECANCELED); // dropped
   }
-  r = ll_cleanup_remote_entry();
-  if (r < 0) {
-    registry->set_failed(r);
-  }
-notify_finish:
   registry->dec_sync_indicator();
 }
 
 void DeleteMechanism::finish(int r) {
   if (r < 0) {
+    registry->set_failed(-ECANCELED); // dropped
     goto notify_finish;
   }
   r = replayer->cleanup_remote_entry(cur_entry->epath, registry, fh, sync_stat,
@@ -3145,6 +3483,7 @@ void PeerReplayer::build_change_mask(const struct ceph_statx &pstx,
 void DirSyncMechanism::finish(int r) {
   int x = 0;
   if (r < 0) {
+    registry->set_failed(-ECANCELED); // dropped
     goto notify_finish;
   }
   x = ((r == 0) ? sync_tree() : ll_sync_tree());
@@ -3309,7 +3648,8 @@ int DirSnapDiffSync::ll_go_next() {
             std::move(entry_path(entry->epath, e_name)));
     d_entry->rollout(entry->fh, e_name, replayer);
     if (d_status == 0) {
-      d_entry->change_mask |= PeerReplayer::SyncEntry::PURGE_REMOTE;
+      d_entry->change_mask |= PeerReplayer::SyncEntry::PURGE_REMOTE |
+                              PeerReplayer::SyncEntry::REPLACED;
       d_entry->prev_d_type = d_type;
     }
     SyncMechanism *syncm =
@@ -3453,7 +3793,8 @@ int DirSnapDiffSync::ll_sync_current_entry() {
     SyncMechanism *syncm = nullptr;
     if (failed_prev) {
       cur_entry->fh.ll_info.p_info = cur_entry->fh.ll_info.r_info;
-      cur_entry->change_mask = 0;     // we need to re-calculate for remote
+      // we need to re-calculate for remote
+      cur_entry->change_mask &= PeerReplayer::SyncEntry::REPLACED;
       cur_entry->pstat_known = false; // we need to re-calculate for remote
       cur_entry->prev_d_type = -1;    // we need to re-calculate for remote
     }
@@ -3756,10 +4097,15 @@ int DirBruteDiffSync::ll_go_next() {
         cache_size--;
         local_stat->inc_cache_hit(sync_stat->current_stat,
                                   replayer->stat_flush_counter_gap);
+      } else if (entry->cache_map_complete) {
+        // the diff base does not have it, no need to look
+        d_entry->change_mask |= PeerReplayer::SyncEntry::CREATE_FRESH;
       }
     } else {
       d_entry->change_mask |= PeerReplayer::SyncEntry::CREATE_FRESH;
     }
+    d_entry->change_mask |=
+        entry->change_mask & PeerReplayer::SyncEntry::REPLACED;
     SyncMechanism *syncm =
         new DirBruteDiffSync(replayer->m_local_mount, std::move(d_entry),
                              registry, sync_stat, fh, replayer);
@@ -3874,15 +4220,13 @@ int DirBruteDiffSync::ll_sync_current_entry() {
     return r;
   }
 
-  if (S_ISDIR(cur_entry->stx.stx_mode)) {
+  if (S_ISDIR(cur_entry->stx.stx_mode) && cur_entry->udirp == nullptr) {
     // The mode and the owner came with the listing of the parent directory.  A
     // client may still have had a change of them.  If the MDS was not sure,
-    // opening the directory asks it, and it waits for the client.  Do not use
-    // cur_entry->udirp, LL_DeleteMechanism needs it for the remote directory.
-    DirUniquePtr udirp;
+    // opening the directory asks it, and it waits for the client.
     r = replayer->ll_open_dirp(replayer->m_local_mount,
-                               cur_entry->fh.ll_info.c_info.inode, udirp,
-                               replayer->m_local_perms);
+                               cur_entry->fh.ll_info.c_info.inode,
+                               cur_entry->udirp, replayer->m_local_perms);
     if (r == 0) {
       r = ceph_ll_getattr(replayer->m_local_mount,
                           cur_entry->fh.ll_info.c_info.inode.get(),
@@ -3923,7 +4267,8 @@ int DirBruteDiffSync::ll_sync_current_entry() {
       (cur_entry->create_fresh() || cur_entry->purge_remote() ||
        need_data_sync)) {
     cur_entry->fh.ll_info.p_info = cur_entry->fh.ll_info.r_info;
-    cur_entry->change_mask = 0;     // we need to re-calculate for remote
+    // we need to re-calculate for remote
+    cur_entry->change_mask &= PeerReplayer::SyncEntry::REPLACED;
     cur_entry->pstat_known = false; // we need to re-calculate for remote
     cur_entry->prev_d_type = -1;    // we need to re-calculate for remote
     SyncMechanism *syncm = new DirBruteDiffSync(
@@ -3951,12 +4296,26 @@ int DirBruteDiffSync::ll_sync_current_entry() {
   //          << dendl;
   // }
 
-  if (cur_entry->purge_remote()) {
-    SyncMechanism *syncm = new LL_DeleteMechanism(
-        replayer->m_local_mount, cur_entry, registry, sync_stat, fh, replayer);
-    registry->sync_pool->sync_direct(syncm, local_stat, local_batch);
+  if (cur_entry->purge_remote() && !cur_entry->create_fresh()) {
+    // Delete what is there.  That can be a whole tree, and other threads can help.
+    // This entry comes next, as a new one.
+    auto d_entry = std::make_shared<PeerReplayer::SyncEntry>(cur_entry->epath);
+    d_entry->fh = cur_entry->fh;
+    d_entry->prev_d_type = cur_entry->prev_d_type;
     cur_entry->change_mask |= PeerReplayer::SyncEntry::CREATE_FRESH;
     cur_entry->fh.ll_info.r_info.inode = nullptr;
+    if (fh.p_mnt == replayer->m_remote_mount) {
+      cur_entry->fh.ll_info.p_info.inode = nullptr;
+    }
+    SyncMechanism *then =
+        new DirBruteDiffSync(replayer->m_local_mount, std::move(cur_entry),
+                             registry, sync_stat, fh, replayer);
+    cur_entry = nullptr;
+    registry->sync_pool->sync_direct(
+        new LL_DeleteMechanism(replayer->m_local_mount, std::move(d_entry),
+                               registry, sync_stat, fh, replayer, nullptr, then),
+        local_stat, local_batch);
+    return 0;
   }
 
   if (cur_entry->create_fresh()) {
@@ -3991,19 +4350,6 @@ int DirBruteDiffSync::ll_sync_current_entry() {
     }
     cur_entry = nullptr;
     return 0;
-  }
-  if (!replayer->turn_off_assert) {
-    ceph_assert(cur_entry->fh.ll_info.c_info.inode != nullptr);
-  }
-  r = replayer->ll_open_dirp(replayer->m_local_mount,
-                             cur_entry->fh.ll_info.c_info.inode,
-                             cur_entry->udirp, replayer->m_local_perms);
-  if (r < 0) {
-    derr << ": failed to do low level opendir of cur snapshot's cur entry="
-         << abs_path(registry->dir_root, cur_entry->epath, fh.m_current.first,
-                     replayer->m_cct)
-         << ": " << cpp_strerror(r) << dendl;
-    return r;
   }
   if (!cur_entry->create_fresh() && !cur_entry->purge_remote()) {
     r = ll_propagate_deleted_entries(cache_size);
@@ -4119,38 +4465,51 @@ void DirBruteDiffSync::finish_sync() {
   }
 }
 
+// only for the status
 int PeerReplayer::get_r_stats(const std::string &dir_path, uint64_t &rfiles,
                               uint64_t &rbytes) {
-  void *buf_file_count = malloc(20);
-  std::string str_rfiles = "";
-  int x1 = ceph_getxattr(m_local_mount, dir_path.c_str(), "ceph.dir.rfiles",
-                         buf_file_count, 20);
-  if (x1 < 0) {
-    derr << ": failed to read ceph.dir.rfiles xattr for directory=" << dir_path
-         << dendl;
-    return x1;
-  } else {
-    str_rfiles = std::move(std::string((char *)buf_file_count, x1));
-    dout(0) << ": xattr ceph.dir.rfiles=" << rfiles
+  auto get = [&](const char *name, uint64_t &value) {
+    char buf[32];
+    int r = ceph_getxattr(m_local_mount, dir_path.c_str(), name, buf,
+                          sizeof(buf) - 1);
+    if (r < 0) {
+      derr << ": failed to read " << name << " xattr for directory=" << dir_path
+           << ": " << cpp_strerror(r) << dendl;
+      return r;
+    }
+    r = parse_number(buf, r, &value);
+    dout(0) << ": xattr " << name << "=" << value
             << " for directory=" << dir_path << dendl;
-  }
+    return r;
+  };
+  int r = get("ceph.dir.rfiles", rfiles);
+  return r < 0 ? r : get("ceph.dir.rbytes", rbytes);
+}
 
-  void *buf_file_bytes = malloc(20);
-  std::string str_rbytes = "";
-  int x2 = ceph_getxattr(m_local_mount, dir_path.c_str(), "ceph.dir.rbytes",
-                         buf_file_bytes, 20);
-  if (x2 < 0) {
-    derr << ": failed to read ceph.dir.rfiles xattr for directory=" << dir_path
-         << dendl;
-    return x2;
-  } else {
-    str_rbytes = std::move(std::string((char *)buf_file_bytes, x2));
-    dout(0) << ": xattr ceph.dir.rbytes=" << rbytes
-            << " for directory=" << dir_path << dendl;
+// The root is not in any listing.  sync_perms() gives it the mode of the live
+// directory, but the snapshot needs the one that the directory had then.
+int PeerReplayer::ll_sync_root_attributes(DirRegistry *registry) {
+  const auto &info = registry->remotediff_fh.ll_info;
+  int mask = CEPH_STATX_MODE | CEPH_STATX_UID | CEPH_STATX_GID;
+  struct ceph_statx cstx, rstx;
+  int r = ceph_ll_getattr(m_local_mount, info.c_info.inode.get(), &cstx, mask,
+                          sync_flags, m_local_perms);
+  if (r == 0) {
+    r = ceph_ll_getattr(m_remote_mount, info.r_info.inode.get(), &rstx, mask,
+                        AT_SYMLINK_NOFOLLOW, m_remote_perms);
   }
-  rfiles = std::stoull(str_rfiles);
-  rbytes = std::stoull(str_rbytes);
-  return 0;
+  if (r == 0 &&
+      (cstx.stx_mode != rstx.stx_mode || cstx.stx_uid != rstx.stx_uid ||
+       cstx.stx_gid != rstx.stx_gid)) {
+    r = ceph_ll_setattr(m_remote_mount, info.r_info.inode.get(), &cstx,
+                        CEPH_SETATTR_MODE | CEPH_SETATTR_UID | CEPH_SETATTR_GID,
+                        m_remote_perms);
+  }
+  if (r < 0) {
+    derr << ": failed to set the attributes of the remote directory="
+         << registry->dir_root << ": " << cpp_strerror(r) << dendl;
+  }
+  return r;
 }
 
 int PeerReplayer::ll_do_synchronize(const std::string &dir_root,
@@ -4207,8 +4566,10 @@ int PeerReplayer::ll_do_synchronize(const std::string &dir_root,
   std::unique_lock<ceph::mutex> lock(m_lock);
   DirRegistry *registry = m_registered.at(dir_root);
   auto sync_stat = m_snap_sync_stats.at(dir_root);
-  registry->dir_root = dir_root, registry->failed = registry->canceled = false;
+  // not registry->canceled: the directory may have been removed in the meantime
+  registry->dir_root = dir_root, registry->failed = false;
   registry->failed_reason = 0;
+  registry->snap_seen = ceph::mono_clock::zero();
   lock.unlock();
 
   int r = ll_pre_sync_check_and_open_registry_inodes(dir_root, current, prev,
@@ -4229,6 +4590,11 @@ int PeerReplayer::ll_do_synchronize(const std::string &dir_root,
   uint64_t rfiles = 0, rbytes = 0;
   get_r_stats(cur_snap_path, rfiles, rbytes);
   lock.lock();
+  if (should_backoff(registry, &r)) {
+    // nobody could stop it before
+    return r;
+  }
+  sync_stat->reset_stats(-1); // of an attempt that has failed
   registry->sync_start(file_mirror_pool.sync_start(dir_root, sync_stat, true));
   sync_stat->current_stat.rfiles = rfiles;
   sync_stat->current_stat.rbytes = rbytes;
@@ -4240,7 +4606,6 @@ int PeerReplayer::ll_do_synchronize(const std::string &dir_root,
   registry->sync_pool->activate();
   lock.unlock();
 
-  struct ceph_statx stx;
   SyncMechanism *syncm = nullptr;
   std::shared_ptr<SyncEntry> cur_entry =
       std::make_shared<SyncEntry>("");
@@ -4279,17 +4644,27 @@ int PeerReplayer::ll_do_synchronize(const std::string &dir_root,
   registry->sync_pool->sync_anyway(syncm, &local_stat, &local_batch);
   registry->wait_for_sync_finish();
 
+  if (!local_batch.empty()) {
+    file_mirror_pool.sync_file_data(&local_batch,
+                                    registry->get_file_sync_queue_idx());
+  }
   registry->sync_pool->sync_finish();
-  file_mirror_pool.sync_finish(registry->get_file_sync_queue_idx(), dir_root);
+  int file_sync_queue_idx = registry->get_file_sync_queue_idx();
+  file_mirror_pool.sync_finish(file_sync_queue_idx, dir_root);
   lock.lock();
+  // remove_directory() must not stop the queue of the next one
   registry->file_sync_queue_idx = -2;
+  file_mirror_pool.sync_cleanup(file_sync_queue_idx);
   registry->sync_pool->deactivate();
   registry->sync_pool = nullptr;
-  // sync_stat->reset_stats(r);
+  local_stat.flush(sync_stat->current_stat);
   lock.unlock();
   should_backoff(registry, &r);
   if (registry->failed) {
     r = registry->failed_reason;
+  }
+  if (r == 0) {
+    r = ll_sync_root_attributes(registry);
   }
   dout(0) << ": sync done-->" << dir_root << ", " << current.first
           << ", r=" << r << dendl;
@@ -4355,7 +4730,7 @@ int PeerReplayer::do_synchronize(const std::string &dir_root, const Snapshot &cu
     dout(5) << ": cannot proceed with sync: " << cpp_strerror(r) << dendl;
     return r;
   }
-  registry->dir_root = dir_root, registry->failed = registry->canceled = false;
+  registry->dir_root = dir_root, registry->failed = false;
   registry->failed_reason = 0;
   FHandles *fh;
   if (registry->snapdiff_fh.p_fd >= 0) {
@@ -4396,31 +4771,8 @@ int PeerReplayer::do_synchronize(const std::string &dir_root, const Snapshot &cu
   }
 
   std::string cur_snap_path = snapshot_path(m_cct, dir_root, current.first);
-  void *buf_file_count = malloc(20);
-  std::string rfiles = "";
-  int x1 = ceph_getxattr(m_local_mount, cur_snap_path.c_str(),
-                         "ceph.dir.rfiles", buf_file_count, 20);
-  if (x1 < 0) {
-    derr << ": failed to read ceph.dir.rfiles xattr for directory=" << dir_root
-         << dendl;
-  } else {
-    rfiles = std::move(std::string((char *)buf_file_count, x1));
-    dout(0) << ": xattr ceph.dir.rfiles=" << rfiles
-            << " for directory=" << dir_root << dendl;
-  }
-
-  void *buf_file_bytes = malloc(20);
-  std::string rbytes = "";
-  int x2 = ceph_getxattr(m_local_mount, cur_snap_path.c_str(),
-                         "ceph.dir.rbytes", buf_file_bytes, 20);
-  if (x2 < 0) {
-    derr << ": failed to read ceph.dir.rfiles xattr for directory=" << dir_root
-         << dendl;
-  } else {
-    rbytes = std::move(std::string((char *)buf_file_bytes, x2));
-    dout(0) << ": xattr ceph.dir.rbytes=" << rbytes
-            << " for directory=" << dir_root << dendl;
-  }
+  uint64_t rfiles = 0, rbytes = 0;
+  get_r_stats(cur_snap_path, rfiles, rbytes);
 
   SyncMechanism *syncm;
   std::shared_ptr <SyncEntry> root_entry;
@@ -4429,8 +4781,8 @@ int PeerReplayer::do_synchronize(const std::string &dir_root, const Snapshot &cu
   dout(0) << ": Number of dir scanning threads=" << dir_scanning_thread
           << dendl;
   registry->sync_start(file_mirror_pool.sync_start(dir_root, sync_stat));
-  sync_stat->current_stat.rfiles = std::stoull(rfiles);
-  sync_stat->current_stat.rbytes = std::stoull(rbytes);
+  sync_stat->current_stat.rfiles = rfiles;
+  sync_stat->current_stat.rbytes = rbytes;
   sync_stat->current_stat.start_timer();
   registry->sync_pool = std::make_unique<DirSyncPool>(
       dir_scanning_thread, thread_pool_queue_size, dir_root, m_peer, sync_stat,
@@ -4481,10 +4833,17 @@ int PeerReplayer::do_synchronize(const std::string &dir_root, const Snapshot &cu
   registry->sync_pool->sync_anyway(syncm, &local_stat, &local_batch);
   registry->wait_for_sync_finish();
 
+  if (!local_batch.empty()) {
+    file_mirror_pool.sync_file_data(&local_batch,
+                                    registry->get_file_sync_queue_idx());
+  }
   registry->sync_pool->sync_finish();
-  file_mirror_pool.sync_finish(registry->get_file_sync_queue_idx(), dir_root);
+  int file_sync_queue_idx = registry->get_file_sync_queue_idx();
+  file_mirror_pool.sync_finish(file_sync_queue_idx, dir_root);
   lock.lock();
+  // remove_directory() must not stop the queue of the next one
   registry->file_sync_queue_idx = -2;
+  file_mirror_pool.sync_cleanup(file_sync_queue_idx);
   registry->sync_pool->deactivate();
   registry->sync_pool = nullptr;
   lock.unlock();
@@ -4532,6 +4891,10 @@ int PeerReplayer::synchronize(const std::string &dir_root,
   std::unique_lock<ceph::mutex> lock(m_lock);
   DirRegistry *registry = m_registered.at(dir_root);
   lock.unlock();
+  registry->lost_changes = get_mount_status(m_remote_mount).lost_changes;
+  // nothing of the last snapshot may be left
+  registry->snapdiff_fh = FHandles();
+  registry->remotediff_fh = FHandles();
 
   int sync_r = 0, r = 0;
   sync_r = use_low_level_api ? ll_do_synchronize(dir_root, current, prev)
@@ -4544,7 +4907,28 @@ int PeerReplayer::synchronize(const std::string &dir_root,
     }
   }
 
-  r = 0;
+  // The files only waited for their data.  Now get everything to the disks of the
+  // remote cluster, so that the snapshot has it.
+  r = ceph_sync_fs(m_remote_mount);
+  if (r < 0) {
+    derr << ": failed to sync the remote file system for dir_root=" << dir_root
+         << ": " << cpp_strerror(r) << dendl;
+    return r;
+  }
+  if (get_mount_status(m_remote_mount).lost_changes != registry->lost_changes) {
+    // the MDS has dropped our session, and with it changes that it had not on
+    // disk yet
+    derr << ": changes of the remote directory have been lost, dir_root="
+         << dir_root << dendl;
+    return -EIO;
+  }
+  r = check_snapshot(dir_root, current, registry->get_diff_base());
+  if (r < 0) {
+    return r;
+  }
+  if (should_backoff(registry, &r)) {
+    return r;
+  }
 
   auto cur_snap_id_str{stringify(current.second)};
   snap_metadata snap_meta[] = {
@@ -4570,28 +4954,27 @@ int PeerReplayer::synchronize(const std::string &dir_root,
   return (sync_r < 0 ? sync_r : r);
 }
 
-int64_t PeerReplayer::get_snap_id_attr(const std::string &dir_root,
-                                       const std::string &attr) {
-  int r =
-      ceph_getxattr(m_remote_mount, dir_root.c_str(), attr.c_str(), nullptr, 0);
-  if (r < 0 && r != -ENODATA) {
-    derr << ": failed to fetch last_snap_id length from dir_root=" << dir_root
-         << ": " << cpp_strerror(r) << dendl;
-  }
-  if (r < 0) {
+// 0 if it is not set.  An error is something else: the remote directory may be
+// dirty then.
+int PeerReplayer::get_snap_id_attr(const std::string &dir_root,
+                                   const std::string &attr, uint64_t *snap_id) {
+  *snap_id = 0;
+  char val[32];
+  int r = ceph_getxattr(m_remote_mount, dir_root.c_str(), attr.c_str(), val,
+                        sizeof(val) - 1);
+  if (r == -ENODATA || r == 0) {
     return 0;
   }
-  size_t xlen = r;
-  char *val = (char *)alloca(xlen + 1);
-  r = ceph_getxattr(m_remote_mount, dir_root.c_str(), attr.c_str(), (void *)val,
-                    xlen);
   if (r < 0) {
     derr << ": failed to fetch '" << attr << "' for dir_root: " << dir_root
          << ": " << cpp_strerror(r) << dendl;
     return r;
   }
-  val[xlen] = '\0';
-  return atoll(val);
+  r = parse_number(val, r, snap_id);
+  if (r < 0) {
+    derr << ": invalid '" << attr << "' for dir_root: " << dir_root << dendl;
+  }
+  return r;
 }
 
 int PeerReplayer::set_snap_id_attr(const std::string &dir_root,
@@ -4607,46 +4990,82 @@ int PeerReplayer::set_snap_id_attr(const std::string &dir_root,
   return 0;
 }
 
-void PeerReplayer::sync_directory(
-    std::string dir_root, std::map<uint64_t, std::string> snaps_deleted,
-    std::map<uint64_t, std::pair<std::string, std::string>> snaps_renamed,
-    Snapshot last_snap, Snapshot cur_snap) {
-  // start mirroring snapshots from the last snap-id synchronized
-
-  int r = propagate_snap_deletes(dir_root, snaps_deleted);
+int PeerReplayer::run_sync_plan(DirRegistry *registry, const SyncPlan &plan) {
+  const auto &dir_root = registry->dir_root;
+  int r = 0;
+  if (should_backoff(registry, &r)) {
+    return r;
+  }
+  r = propagate_snap_deletes(dir_root, plan.snaps_deleted);
   if (r < 0) {
     derr << ": failed to propgate deleted snapshots" << dendl;
-    goto sanity_check;
+    return r;
   }
 
-  r = propagate_snap_renames(dir_root, snaps_renamed);
+  r = propagate_snap_renames(dir_root, plan.snaps_renamed);
   if (r < 0) {
     derr << ": failed to propgate renamed snapshots" << dendl;
-    goto sanity_check;
+    return r;
   }
 
-  if (last_snap.second != cur_snap.second) {
-    dout(10) << ": synchronizing snap-id=" << cur_snap.second
-             << "of directory=" << dir_root << dendl;
+  if (plan.has_snap_to_sync()) {
     dout(0) << ": dir_root=" << dir_root
-            << ", cur_snap.first=" << cur_snap.first << ", "
-            << "cur_snap.second=" << cur_snap.second
-            << ", last_snap.first=" << last_snap.first
-            << ", last_snap.second=" << last_snap.second << dendl;
-    r = _do_sync_snaps(dir_root, cur_snap, last_snap);
+            << ", cur_snap.first=" << plan.cur_snap.first << ", "
+            << "cur_snap.second=" << plan.cur_snap.second
+            << ", last_snap.first=" << plan.last_snap.first
+            << ", last_snap.second=" << plan.last_snap.second << dendl;
+    r = _do_sync_snaps(dir_root, plan.cur_snap, plan.last_snap);
+  }
+  return r;
+}
+
+void PeerReplayer::sync_directory(std::string dir_root, SyncPlan plan) {
+  // start mirroring snapshots from the last snap-id synchronized
+  auto max_snaps = g_ceph_context->_conf.get_val<uint64_t>(
+      "cephfs_mirror_max_snapshot_sync_per_cycle");
+  DirRegistry *registry;
+  {
+    std::scoped_lock locker(m_lock);
+    registry = m_registered.at(dir_root);
   }
 
+  int r = 0;
+  for (uint64_t i = 0; i < max_snaps; ++i) {
+    r = run_sync_plan(registry, plan);
+    int backoff_r = 0;
+    if (r < 0 || !plan.has_snap_to_sync() ||
+        should_backoff(registry, &backoff_r)) {
+      break;
+    }
+    {
+      std::scoped_lock locker(m_lock);
+      _reset_failed_count(dir_root);
+      if (!start_syncing) {
+        break;
+      }
+    }
+    // go on with the next one, do not wait for the next scan
+    plan = SyncPlan();
+    r = make_sync_plan(dir_root, plan);
+    if (r < 0 || plan.empty()) {
+      break;
+    }
+  }
+  unlock_directory(dir_root, registry);
 
-sanity_check:
   std::unique_lock locker(m_lock);
   if (r < 0) {
     _inc_failed_count(dir_root);
+    m_check_mounts = true;
+    if (m_perf_counters) {
+      m_perf_counters->inc(l_cephfs_mirror_peer_replayer_snap_sync_failures);
+    }
   } else {
     _reset_failed_count(dir_root);
   }
   unregister_directory(dir_root);
   ++nr_replayers;
-  m_cond.notify_one();
+  m_cond.notify_all();
 }
 
 int PeerReplayer::get_candidate_snap(
@@ -4664,6 +5083,7 @@ int PeerReplayer::get_candidate_snap(
       sync_from_remote) {
     remote_diff_base = true;
   }
+  const std::string prefix = snap_prefix;
   locker.unlock();
 
   int r = 0;
@@ -4677,11 +5097,10 @@ int PeerReplayer::get_candidate_snap(
   std::map<uint64_t, std::string>::iterator it = local_snap_map.end();
 
   if (!remote_diff_base) {
-    r = get_snap_id_attr(dir_root, "ceph.mirror.diff_base");
+    r = get_snap_id_attr(dir_root, "ceph.mirror.diff_base", &diff_base);
     if (r < 0) {
       return r;
     }
-    diff_base = r;
     if (diff_base > 0 && !remote_snap_map.empty() &&
         remote_snap_map.rbegin()->first > diff_base) {
       diff_base = remote_snap_map.rbegin()->first;
@@ -4689,17 +5108,18 @@ int PeerReplayer::get_candidate_snap(
       if (r < 0) {
         return r;
       }
-    } else if (diff_base > 0) {
+    }
+    auto last = remote_snap_map.find(diff_base);
+    if (diff_base > 0 && last == remote_snap_map.end()) {
       dout(4) << ": diff_base_snap_id=" << diff_base << " got deleted for "
               << dir_root << dendl;
     }
-    auto last = remote_snap_map.find(diff_base);
     if (diff_base > 0 && last != remote_snap_map.end()) {
-      r = get_snap_id_attr(dir_root, "ceph.mirror.dirty_snap_id");
+      r = get_snap_id_attr(dir_root, "ceph.mirror.dirty_snap_id",
+                           &dirty_snap_id);
       if (r < 0) {
         return r;
       }
-      dirty_snap_id = r;
       if (dirty_snap_id == diff_base) {
         dout(4) << ": ceph.mirror.dirty_snap_id is equal to "
                    "ceph.mirror.diff_base for directory="
@@ -4725,7 +5145,7 @@ int PeerReplayer::get_candidate_snap(
     if (!local_snap_map.empty() && it == local_snap_map.end()) {
       it = prev(local_snap_map.end());
       for (;; it--) {
-        if (it->second.starts_with(snap_prefix)) {
+        if (it->second.starts_with(prefix)) {
           break;
         }
         if (it == local_snap_map.begin()) {
@@ -4740,7 +5160,7 @@ int PeerReplayer::get_candidate_snap(
                ? local_snap_map.begin()
                : local_snap_map.upper_bound(remote_snap_map.rbegin()->first);
       for (; it != local_snap_map.end(); ++it) {
-        if (it->second.starts_with(snap_prefix)) {
+        if (it->second.starts_with(prefix)) {
           break;
         }
       }
@@ -4773,8 +5193,7 @@ int PeerReplayer::get_candidate_snap(
   return 0;
 }
 
-int PeerReplayer::do_sync_snaps(const std::string &dir_root,
-                                bool *nothing_to_sync) {
+int PeerReplayer::make_sync_plan(const std::string &dir_root, SyncPlan &plan) {
   dout(20) << ": dir_root=" << dir_root << dendl;
 
   std::map<uint64_t, std::string> local_snap_map;
@@ -4794,8 +5213,8 @@ int PeerReplayer::do_sync_snaps(const std::string &dir_root,
 
   // infer deleted and renamed snapshots from local and remote
   // snap maps
-  std::map<uint64_t, std::string> snaps_deleted;
-  std::map<uint64_t, std::pair<std::string, std::string>> snaps_renamed;
+  auto &snaps_deleted = plan.snaps_deleted;
+  auto &snaps_renamed = plan.snaps_renamed;
   for (auto &[primary_snap_id, snap_name] : remote_snap_map) {
     auto it = local_snap_map.find(primary_snap_id);
     if (it == local_snap_map.end()) {
@@ -4820,12 +5239,6 @@ int PeerReplayer::do_sync_snaps(const std::string &dir_root,
     }
   }
 
-  bool need_thread = false;
-
-  if (!snaps_deleted.empty() || !snaps_renamed.empty()) {
-    need_thread = true;
-  }
-
   if (!remote_snap_map.empty()) {
     auto last_synced_snap = remote_snap_map.rbegin();
     set_last_synced_snap(dir_root, last_synced_snap->first,
@@ -4837,41 +5250,21 @@ int PeerReplayer::do_sync_snaps(const std::string &dir_root,
   if (r < 0) {
     return r;
   }
-
-  auto [last_snap, cur_snap] = snap_pair;
-  if (last_snap.second != cur_snap.second) {
-    need_thread = true;
-  }
-
-  if (need_thread) {
-    {
-      std::scoped_lock locker(m_lock);
-      --nr_replayers;
-    }
-    {
-      std::scoped_lock thread_map_locker(thread_map_lock);
-      thread_map[dir_root] = std::make_unique<std::thread>(
-          &PeerReplayer::sync_directory, this, dir_root, snaps_deleted,
-          snaps_renamed, last_snap, cur_snap);
-      dout(5) << ": spawning thread for synchronization of directory="
-              << dir_root << dendl;
-    }
-    *nothing_to_sync = false;
-  } else {
-    dout(20) << ": nothing to synchronize" << dendl;
-  }
-
+  plan.last_snap = snap_pair.first;
+  plan.cur_snap = snap_pair.second;
   return 0;
 }
 
 int PeerReplayer::_do_sync_snaps(const std::string &dir_root, Snapshot cur_snap,
                                  Snapshot last_snap) {
   int r = 0;
+  // not whole seconds, many snapshots take less
+  auto now = [] {
+    return std::chrono::duration<double>(clock::now().time_since_epoch()).count();
+  };
   double start = 0, end = 0, duration = 0;
   if (m_perf_counters) {
-    start = std::chrono::duration_cast<std::chrono::seconds>(
-                clock::now().time_since_epoch())
-                .count();
+    start = now();
     utime_t t;
     t.set_from_double(start);
     m_perf_counters->tset(l_cephfs_mirror_peer_replayer_last_synced_start, t);
@@ -4907,16 +5300,16 @@ int PeerReplayer::_do_sync_snaps(const std::string &dir_root, Snapshot cur_snap,
            << ", but still proceed taking snapshot in remote" << dendl;
     }
   }
+  uint64_t sync_bytes = 0;
   if (took_snapshot) {
     std::unique_lock<ceph::mutex> lock(m_lock);
     auto sync_stat = m_snap_sync_stats.at(dir_root);
+    sync_bytes = sync_stat->sync_bytes;
     sync_stat->reset_stats(0);
   }
   if (m_perf_counters) {
     m_perf_counters->inc(l_cephfs_mirror_peer_replayer_snaps_synced);
-    end = std::chrono::duration_cast<std::chrono::seconds>(
-              clock::now().time_since_epoch())
-              .count();
+    end = now();
     utime_t t;
     t.set_from_double(end);
     m_perf_counters->tset(l_cephfs_mirror_peer_replayer_last_synced_end, t);
@@ -4926,39 +5319,26 @@ int PeerReplayer::_do_sync_snaps(const std::string &dir_root, Snapshot cur_snap,
     m_perf_counters->tset(l_cephfs_mirror_peer_replayer_last_synced_duration,
                           t);
     m_perf_counters->set(l_cephfs_mirror_peer_replayer_last_synced_bytes,
-                         m_snap_sync_stats.at(dir_root)->sync_bytes);
+                         sync_bytes);
   }
 
-  set_last_synced_stat(dir_root, cur_snap.second, cur_snap.first, duration);
+  set_last_synced_stat(dir_root, cur_snap.second, cur_snap.first, duration,
+                       sync_bytes);
   return (sync_r < 0 ? sync_r : r);
-}
-
-int PeerReplayer::sync_snaps(const std::string &dir_root,
-                             std::unique_lock<ceph::mutex> &locker) {
-  dout(20) << ": dir_root=" << dir_root << dendl;
-  locker.unlock();
-  bool nothing_to_sync = true;
-  int r = do_sync_snaps(dir_root, &nothing_to_sync);
-  locker.lock();
-  if (r < 0) {
-    derr << ": failed to sync snapshots for dir_root=" << dir_root << dendl;
-    _inc_failed_count(dir_root);
-    unregister_directory(dir_root);
-  } else if (nothing_to_sync) {
-    unregister_directory(dir_root);
-  }
-  return r;
 }
 
 void PeerReplayer::cleanup_idle_threads(std::unique_lock<ceph::mutex> &locker) {
   ceph_assert(ceph_mutex_is_locked(m_lock));
 
-  if (m_deleted_directories.empty()) {
+  // Those that still stop their work come next time, do not wait for them.
+  auto busy = std::partition(
+      m_deleted_directories.begin(), m_deleted_directories.end(),
+      [this](auto &dir) { return !m_registered.count(dir); });
+  std::vector<std::string> deleted(m_deleted_directories.begin(), busy);
+  m_deleted_directories.erase(m_deleted_directories.begin(), busy);
+  if (deleted.empty()) {
     return;
   }
-  std::vector<std::string> deleted;
-  swap(deleted, m_deleted_directories);
-
 
   locker.unlock();
 
@@ -4977,30 +5357,112 @@ void PeerReplayer::cleanup_idle_threads(std::unique_lock<ceph::mutex> &locker) {
   locker.lock();
 }
 
+bool PeerReplayer::has_idle_directory() const {
+  return std::any_of(m_directories.begin(), m_directories.end(),
+                     [this](auto &dir) { return !m_registered.count(dir); });
+}
+
+// Starts a thread if there is something to do for the directory.  m_lock is not
+// held while we talk to the clusters.
+void PeerReplayer::scan_directory(const std::string &dir_root,
+                                  std::unique_lock<ceph::mutex> &locker) {
+  locker.unlock();
+  {
+    // the thread of the last sync is done, the directory is not registered
+    std::scoped_lock thread_map_locker(thread_map_lock);
+    auto thread_it = thread_map.find(dir_root);
+    if (thread_it != thread_map.end()) {
+      thread_it->second->join();
+      thread_map.erase(thread_it);
+    }
+  }
+  locker.lock();
+
+  // Has it been removed in the meantime?
+  auto stat_it = m_snap_sync_stats.find(dir_root);
+  if (stat_it == m_snap_sync_stats.end()) {
+    return;
+  }
+
+  // From here on remove_directory() finds the registry and cancels the sync.
+  auto registry = new DirRegistry();
+  registry->dir_root = dir_root;
+  registry->lock_key = stat_it->second->dir_lock_key;
+  m_registered.emplace(dir_root, registry);
+  dout(5) << ": dir_root=" << dir_root << " registered" << dendl;
+  locker.unlock();
+
+  SyncPlan plan;
+  int r = try_lock_directory(dir_root, registry);
+  bool busy = r == -EWOULDBLOCK;
+  if (r == 0) {
+    r = sync_perms(dir_root);
+  }
+  if (r == 0) {
+    r = make_sync_plan(dir_root, plan);
+    if (r < 0) {
+      derr << ": failed to sync snapshots for dir_root=" << dir_root << dendl;
+    }
+  }
+  bool start_thread = r == 0 && !plan.empty();
+  if (!start_thread) {
+    unlock_directory(dir_root, registry);
+  }
+
+  locker.lock();
+  if (start_thread) {
+    --nr_replayers;
+    locker.unlock();
+    {
+      std::scoped_lock thread_map_locker(thread_map_lock);
+      thread_map[dir_root] = std::make_unique<std::thread>(
+          &PeerReplayer::sync_directory, this, dir_root, std::move(plan));
+      dout(5) << ": spawning thread for synchronization of directory="
+              << dir_root << dendl;
+    }
+    locker.lock();
+    return;
+  }
+
+  if (r == 0) {
+    dout(20) << ": nothing to synchronize" << dendl;
+    _reset_failed_count(dir_root);
+  } else if (!busy) {
+    _inc_failed_count(dir_root);
+    m_check_mounts = true;
+    if (m_perf_counters) {
+      m_perf_counters->inc(l_cephfs_mirror_peer_replayer_snap_sync_failures);
+    }
+  }
+  unregister_directory(dir_root);
+}
+
 void PeerReplayer::run_scan() {
   dout(10) << ": scanning thread started" << dendl;
 
   std::unique_lock locker(m_lock);
-  monotime last_scan = clock::zero();
-  std::string next_dir = "";
-  int idx = 0;
-  if (idx < m_directories.size()) {
-    next_dir = m_directories[idx];
+  if (!wait_for_remote(locker)) {
+    dout(5) << ": exiting" << dendl;
+    return;
   }
 
+  monotime last_scan = clock::zero();
+  std::string next_dir = ""; // the one to go on with
+
+  auto work_to_do = [this] {
+    return start_syncing && nr_replayers > 0 && has_idle_directory();
+  };
+
   while (true) {
-    m_cond.wait(locker, [this] {
-      return is_stopping() || (start_syncing && nr_replayers > 0 &&
-                               m_directories.size() > m_registered.size() &&
-                               !m_directories.empty());
+    m_cond.wait(locker, [&] {
+      return is_stopping() || m_check_mounts || work_to_do();
     });
-    dout(2) << ": 1-->start_syncing=" << start_syncing
-            << ", nr_replayers=" << nr_replayers
-            << ", total_directories=" << m_directories.size()
-            << ", registered_directories=" << m_registered.size()
-            << ", idx=" << idx << dendl;
     if (is_stopping()) {
       dout(5) << ": exiting" << dendl;
+      break;
+    }
+    if (m_check_mounts && !check_mounts(locker)) {
+      dout(5) << ": exiting as client is blocklisted, or on shutdown" << dendl;
       break;
     }
     cleanup_idle_threads(locker);
@@ -5010,69 +5472,45 @@ void PeerReplayer::run_scan() {
     auto retry_interval = g_ceph_context->_conf.get_val<uint64_t>(
         "cephfs_mirror_retry_failed_directories_interval");
 
-    std::chrono::duration<double> interval = clock::now() - last_scan;
-    if (interval.count() < scan_interval - 1.0) {
-
-      auto timeout = std::chrono::seconds(static_cast<int64_t>(
-          std::max(scan_interval - interval.count(), 1.0)));
-      m_cond.wait_for(locker, timeout,
+    m_cond.wait_until(locker, last_scan + std::chrono::seconds(scan_interval),
                       [this] { return is_stopping(); });
-    }
     if (is_stopping()) {
       dout(5) << ": exiting" << dendl;
       break;
     }
-    dout(2) << ": 2-->start_syncing=" << start_syncing
-            << ", nr_replayers=" << nr_replayers
-            << ", total_directories=" << m_directories.size()
-            << ", registered_directories=" << m_registered.size()
-            << ", idx=" << idx << dendl;
-
-    if (!(start_syncing && nr_replayers > 0 &&
-          m_directories.size() > m_registered.size() &&
-          !m_directories.empty())) {
-      last_scan = clock::now();
-      continue;
-    }
-
-    locker.unlock();
-
     if (m_fs_mirror->is_blocklisted()) {
       dout(5) << ": exiting as client is blocklisted" << dendl;
       break;
     }
-
-    locker.lock();
-
-    // dout(0) << "start idx=" << idx << ", next_dir=" << next_dir
-    //         << ", registered=" << m_registered.size()
-    //         << ", total=" << m_directories.size() << dendl;
-    if (idx >= m_directories.size() || m_directories[idx] != next_dir) {
-      idx = std::find(m_directories.begin(), m_directories.end(), next_dir) -
-            m_directories.begin();
-      if (idx >= (int)m_directories.size()) {
-        idx = (int)m_directories.size() - 1;
-      }
+    if (!work_to_do()) {
+      last_scan = clock::now();
+      continue;
     }
-    dout(2) << ": 3-->start_syncing=" << start_syncing
+
+    // Directories can come and go while we talk to the clusters.  So go through a
+    // copy of the list, starting where the last scan has ended.
+    auto dirs = m_directories;
+    auto start = std::find(dirs.begin(), dirs.end(), next_dir);
+    if (start != dirs.end()) {
+      std::rotate(dirs.begin(), start, dirs.end());
+    }
+    dout(2) << ": start_syncing=" << start_syncing
             << ", nr_replayers=" << nr_replayers
             << ", total_directories=" << m_directories.size()
             << ", registered_directories=" << m_registered.size()
-            << ", idx=" << idx << dendl;
+            << ", next_dir=" << dirs.front() << dendl;
 
-    for (int i = 0; i < (int)m_directories.size() && nr_replayers > 0 &&
-                    m_directories.size() > m_registered.size();
-         ++i, idx = (idx + 1) % m_directories.size()) {
-      next_dir = m_directories[idx];
-      dout(2) << ": 4-->start_syncing=" << start_syncing
-              << ", nr_replayers=" << nr_replayers
-              << ", total_directories=" << m_directories.size()
-              << ", registered_directories=" << m_registered.size()
-              << ", idx=" << idx << ", next_dir=" << next_dir << dendl;
-      // dout(0) << "idx=" << idx << ", next_dir=" << next_dir
-      //         << ", registered=" << m_registered.size()
-      //         << ", total=" << m_directories.size() << dendl;
-      auto &sync_stat = m_snap_sync_stats.at(next_dir);
+    next_dir = "";
+    for (auto &dir : dirs) {
+      if (is_stopping() || !start_syncing || nr_replayers <= 0) {
+        next_dir = dir;
+        break;
+      }
+      auto it = m_snap_sync_stats.find(dir);
+      if (it == m_snap_sync_stats.end() || m_registered.count(dir)) {
+        continue;
+      }
+      auto &sync_stat = it->second;
       if (sync_stat->failed) {
         std::chrono::duration<double> d =
             clock::now() - *sync_stat->last_failed;
@@ -5080,48 +5518,8 @@ void PeerReplayer::run_scan() {
           continue;
         }
       }
-
-      if (m_registered.count(next_dir)) {
-        continue;
-      }
-
-
-      locker.unlock();
-      {
-        std::scoped_lock thread_map_locker(thread_map_lock);
-        auto thread_it = thread_map.find(next_dir);
-        if (thread_it != thread_map.end()) {
-          thread_it->second->join();
-          thread_map.erase(thread_it);
-        }
-      }
-      locker.lock();
-
-      int r = register_directory(next_dir);
-      if (r == 0) {
-        r = sync_perms(next_dir);
-        if (r == 0) {
-          r = sync_snaps(next_dir, locker);
-          if (r < 0 && m_perf_counters) {
-            m_perf_counters->inc(
-                l_cephfs_mirror_peer_replayer_snap_sync_failures);
-          }
-        } else {
-          _inc_failed_count(next_dir);
-          if (m_perf_counters) {
-            m_perf_counters->inc(
-                l_cephfs_mirror_peer_replayer_snap_sync_failures);
-          }
-          unregister_directory(next_dir);
-        }
-      }
+      scan_directory(dir, locker);
     }
-    next_dir = m_directories[idx];
-    dout(2) << ": 5-->start_syncing=" << start_syncing
-            << ", nr_replayers=" << nr_replayers
-            << ", total_directories=" << m_directories.size()
-            << ", registered_directories=" << m_registered.size()
-            << ", idx=" << idx << ", next_dir=" << next_dir << dendl;
     last_scan = clock::now();
   }
 }
@@ -5133,9 +5531,9 @@ void PeerReplayer::peer_status(Formatter *f) {
     f->open_object_section(dir_root);
     sync_stat->dump_stats(f);
     if (!sync_stat->failed && sync_stat->current_syncing_snap) {
-      auto &dir_sync_pool = m_registered.at(dir_root)->sync_pool;
-      if (dir_sync_pool) {
-        dir_sync_pool->dump_stats(f);
+      auto it = m_registered.find(dir_root);
+      if (it != m_registered.end() && it->second->sync_pool) {
+        it->second->sync_pool->dump_stats(f);
       }
     }
     f->close_section(); // dir_root

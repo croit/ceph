@@ -34,7 +34,7 @@ struct SnapSyncStat {
   boost::optional<double> last_sync_duration;
   boost::optional<uint64_t>
       last_sync_bytes; // last sync bytes for display in status
-  uint64_t sync_bytes =
+  std::atomic<uint64_t> sync_bytes =
       0; // sync bytes counter, independently for each directory sync.
   uint64_t dir_lock_key = 0;
   uint64_t generate64BitID() {
@@ -46,8 +46,8 @@ struct SnapSyncStat {
   }
   SnapSyncStat() : dir_lock_key(generate64BitID()) {}
   struct SyncStat {
-    uint64_t rfiles;
-    uint64_t rbytes;
+    uint64_t rfiles = 0;
+    uint64_t rbytes = 0;
     std::string diff_base = "";
     uint64_t files_in_flight = 0;
     uint64_t files_data_synced = 0;
@@ -182,6 +182,7 @@ struct SnapSyncStat {
       last_stat.start_time = boost::none;
     }
     current_stat = SyncStat();
+    sync_bytes = 0;
   }
   void dump_stats(Formatter *f) {
     if (failed) {
@@ -373,7 +374,7 @@ public:
   // shutdown replayer for a peer
   void shutdown();
 
-  // add a directory to mirror queue
+  // add a directory to mirror queue, no change if it is there already
   void add_directory(std::string_view dir_root);
 
   // remove a directory from queue
@@ -469,7 +470,9 @@ private:
   };
 
   struct DirRegistry {
-    int fd;
+    int fd = -1;
+    bool locked = false; // see lock_directory_before_sync
+    uint64_t lock_key = 0;
     std::atomic<bool> canceled = false;
     std::atomic<bool> failed = false;
     std::string dir_root;
@@ -479,13 +482,25 @@ private:
     std::unique_ptr<C_SaferCond> sync_finish_cond;
     std::atomic<int> sync_indicator = 0;
     std::unique_ptr<DirSyncPool> sync_pool = nullptr;
+    // when the current snapshot has been seen, see check_current_snapshot()
+    std::mutex snap_check_lock;
+    InodeSharedPtr live_dir = nullptr;
+    uint64_t snap_seq = 0;
+    // state of the remote client when the sync has started
+    uint64_t lost_changes = 0;
+    ceph::mono_time snap_seen = ceph::mono_clock::zero();
+    // the previous snapshot, if the current one is compared with it
+    boost::optional<Snapshot> get_diff_base() const {
+      return snapdiff_fh.ll_info.p_info.inode ? snapdiff_fh.m_prev : boost::none;
+    }
     void set_failed(int r) {
       ceph_assert(r < 0);
       if (failed || canceled) {
         return;
       }
+      int none = 0;
+      failed_reason.compare_exchange_strong(none, r); // keep the first one
       failed.store(true);
-      failed_reason.store(r);
     }
     void sync_start(int _file_sync_queue_idx) {
       sync_indicator = 0;
@@ -496,11 +511,28 @@ private:
     int get_file_sync_queue_idx() { return file_sync_queue_idx; }
     void inc_sync_indicator() { ++sync_indicator; }
     void dec_sync_indicator() {
-      --sync_indicator;
-      if (sync_indicator <= 0) {
+      if (--sync_indicator == 0) {
         sync_finish_cond->complete(0);
       }
     }
+  };
+
+  // A directory on the remote side that has to go.  Several threads can delete its
+  // children.  The one that deletes the last child also removes the directory, and
+  // then looks at the parent.  As with AncestorsLink, the children keep it alive.
+  struct DeleteNode {
+    std::shared_ptr<DeleteNode> parent;
+    std::string epath;
+    FHandles::LL_Fhandle_Info::InodeInfo r_info;
+    std::atomic<int> pending = 1; // the children, and the listing of the directory
+    std::atomic<bool> failed = false;
+    std::unique_ptr<SyncMechanism> then; // what comes in its place
+    // out of line, SyncMechanism is not complete here
+    DeleteNode(const std::shared_ptr<DeleteNode> &parent,
+               const std::string &epath,
+               const FHandles::LL_Fhandle_Info::InodeInfo &r_info,
+               std::unique_ptr<SyncMechanism> &&then);
+    ~DeleteNode();
   };
 
   struct CacheInfo {
@@ -518,6 +550,8 @@ private:
     bool pstat_known = false;
     DirUniquePtr udirp = nullptr;
     std::unordered_map<std::string, PeerReplayer::CacheInfo> cache_map;
+    // cache_map has all entries that the diff base has
+    bool cache_map_complete = false;
     std::unordered_map<std::string, std::pair<int, int>> snapdiff_map;
     int prev_d_type = -1;
     // ll_info
@@ -526,6 +560,9 @@ private:
     static const unsigned int CREATE_FRESH = (1 << 21);
     static const unsigned int WASNT_DIR_IN_PREV_SNAPSHOT = (1 << 22);
     static const unsigned int CHANGE_MASK_POPULATED = (1 << 23);
+    // The previous snapshot has something else with this name (another inode), or
+    // it is below such a directory.
+    static const unsigned int REPLACED = (1 << 24);
     std::string epath;
     ceph_dir_result *dirp = nullptr; // valid for directories
     ceph_snapdiff_info info;
@@ -585,6 +622,7 @@ private:
 
     bool purge_remote() { return (change_mask & PURGE_REMOTE); }
     bool create_fresh() { return (change_mask & CREATE_FRESH); }
+    bool replaced() { return (change_mask & REPLACED); }
     bool wasnt_dir_in_prev_snapshot() {
       return (change_mask & WASNT_DIR_IN_PREV_SNAPSHOT);
     }
@@ -610,8 +648,7 @@ private:
                      std::queue<FileSyncMechanism *> *local_batch);
     void update_state(int thread_count);
     void dump_stats(Formatter *f) {
-      std::scoped_lock lock(mtx);
-      f->dump_unsigned("dir_sync_queue_size", sync_queue.size());
+      f->dump_unsigned("dir_sync_queue_size", queued);
     }
     void update_qlimit(int _qlimit);
     void set_low_level(bool _low_level) { low_level = _low_level; }
@@ -633,6 +670,9 @@ private:
       }
     };
     void run(DirScanner *dir_scanner);
+    void start_scanner();
+    void hand_over_batch(DirScanner *dir_scanner,
+                         std::unique_lock<std::mutex> &lock);
     void drain_queue();
     bool _try_sync(SyncMechanism *task);
     int num_threads;
@@ -640,9 +680,11 @@ private:
     std::vector <DirScanner*> dir_scanners;
     bool active;
     std::condition_variable pick_cv;
+    std::condition_variable hand_over_cv;
+    int handing_over = 0; // batches on their way to the file pool
     std::mutex mtx;
-    int queued = 0;
-    int qlimit;
+    std::atomic<int> queued = 0; // size of sync_queue
+    std::atomic<int> qlimit;
     std::string epath;
     const Peer &m_peer; // just for using dout
     std::shared_ptr<SnapSyncStat>& sync_stat;
@@ -659,16 +701,31 @@ private:
 
   std::map<std::string, std::unique_ptr<std::thread>> thread_map;
 
-  void sync_directory(
-      std::string dir_root, std::map<uint64_t, std::string> snaps_deleted,
-      std::map<uint64_t, std::pair<std::string, std::string>> snaps_renamed,
-      Snapshot last_snap, Snapshot cur_snap);
+  // what has to be done for a directory on the remote side
+  struct SyncPlan {
+    std::map<uint64_t, std::string> snaps_deleted;
+    std::map<uint64_t, std::pair<std::string, std::string>> snaps_renamed;
+    Snapshot last_snap, cur_snap;
+    bool has_snap_to_sync() const {
+      return last_snap.second != cur_snap.second;
+    }
+    bool empty() const {
+      return snaps_deleted.empty() && snaps_renamed.empty() &&
+             !has_snap_to_sync();
+    }
+  };
+  int make_sync_plan(const std::string &dir_root, SyncPlan &plan);
+  int run_sync_plan(DirRegistry *registry, const SyncPlan &plan);
+  void sync_directory(std::string dir_root, SyncPlan plan);
 
-  int max_concurrent_directory_syncs;
-  int nr_replayers;
+  int max_concurrent_directory_syncs = 0;
+  int nr_replayers = 0;
   std::unique_ptr <std::thread> scanner_thread;
   void run_scan();
-  
+  bool has_idle_directory() const;
+  void scan_directory(const std::string &dir_root,
+                      std::unique_lock<ceph::mutex> &locker);
+
   FileMirrorPool& file_mirror_pool;
 
   // stats sent to service daemon
@@ -687,8 +744,6 @@ private:
                             const std::string &snap_name) {
     std::scoped_lock locker(m_lock);
     _set_last_synced_snap(dir_root, snap_id, snap_name);
-    auto &sync_stat = m_snap_sync_stats.at(dir_root);
-    sync_stat->sync_bytes = 0;
   }
   void set_current_syncing_snap(const std::string &dir_root, uint64_t snap_id,
                                 const std::string &snap_name) {
@@ -712,20 +767,17 @@ private:
     ++sync_stat->renamed_snap_count;
   }
   void set_last_synced_stat(const std::string &dir_root, uint64_t snap_id,
-                            const std::string &snap_name, double duration) {
+                            const std::string &snap_name, double duration,
+                            uint64_t sync_bytes) {
     std::scoped_lock locker(m_lock);
     _set_last_synced_snap(dir_root, snap_id, snap_name);
     auto &sync_stat = m_snap_sync_stats.at(dir_root);
     sync_stat->last_synced = clock::now();
     sync_stat->last_sync_duration = duration;
-    sync_stat->last_sync_bytes = sync_stat->sync_bytes;
+    sync_stat->last_sync_bytes = sync_bytes;
     ++sync_stat->synced_snap_count;
   }
-  void inc_sync_bytes(const std::string &dir_root, const uint64_t& b) {
-    std::scoped_lock locker(m_lock);
-    auto &sync_stat = m_snap_sync_stats.at(dir_root);
-    sync_stat->sync_bytes += b;
-  }
+  void inc_sync_bytes(SnapSyncStat &sync_stat, uint64_t b);
 
 
   CephContext *m_cct;
@@ -747,20 +799,29 @@ private:
   std::mutex thread_map_lock;
   ceph::condition_variable m_cond;
   RadosRef m_remote_cluster;
-  MountRef m_remote_mount;
-  bool m_stopping = false;
+  MountRef m_remote_mount = nullptr;
+  std::atomic<bool> m_stopping = false;
+  bool m_check_mounts = false; // a sync has failed, see check_mounts()
 
   ServiceDaemonStats m_service_daemon_stats;
 
   PerfCounters *m_perf_counters;
 
 
-  int register_directory(const std::string &dir_root);
+  int connect_remote();
+  void disconnect_remote();
+  bool wait_for_remote(std::unique_lock<ceph::mutex> &locker);
+  bool check_mounts(std::unique_lock<ceph::mutex> &locker);
+
   void unregister_directory(const std::string &dir_root);
   int try_lock_directory(const std::string &dir_root, DirRegistry *registry);
   void unlock_directory(const std::string &dir_root, DirRegistry* registry);
-  int sync_snaps(const std::string &dir_root,
-                 std::unique_lock<ceph::mutex> &locker);
+
+  // For flags of statx and co.: the attributes of a snapshot do not change, but
+  // another daemon may have worked on the remote directory in the meantime.
+  unsigned int get_sync_flags(MountRef mnt) const {
+    return mnt == m_remote_mount ? AT_SYMLINK_NOFOLLOW : sync_flags;
+  }
 
   int build_snap_map(const std::string &dir_root, std::map<uint64_t, std::string> *snap_map,
                      bool is_remote=false);
@@ -784,6 +845,12 @@ private:
 
   int should_sync_entry(const std::string &epath, const struct ceph_statx &cstx,
                         const FHandles &fh, bool *need_data_sync, bool *need_attr_sync);
+
+  // Is there still the same snapshot with this name?
+  int check_snapshot(const std::string &dir_root, const Snapshot &snap,
+                     const boost::optional<Snapshot> &diff_base = boost::none);
+  int check_current_snapshot(DirRegistry *registry, const Snapshot &snap,
+                             ceph::mono_time since);
 
   int ll_open_inode(MountRef mnt, FHandles::LL_Fhandle_Info::InodeInfo &info,
                     struct ceph_statx &stx, unsigned int want,
@@ -816,6 +883,7 @@ private:
   }
   int get_r_stats(const std::string &dir_path, uint64_t &rfiles,
                   uint64_t &rbytes);
+  int ll_sync_root_attributes(DirRegistry *registry);
   int ll_do_synchronize(const std::string &dir_root, const Snapshot &current,
                         boost::optional<Snapshot> prev);
   int ll_do_synchronize(const std::string &dir_root, const Snapshot &current) {
@@ -826,7 +894,6 @@ private:
                   boost::optional<Snapshot> prev, bool *took_snapshot);
   int _do_sync_snaps(const std::string &dir_root, Snapshot cur_snap,
                      Snapshot last_snap);
-  int do_sync_snaps(const std::string &dir_root, bool *nothing_to_sync);
 
   int sync_attributes(std::shared_ptr<SyncEntry> &cur_entry,
                       const FHandles &fh);
@@ -856,8 +923,8 @@ private:
   enqueue_file_transfer(FileSyncMechanism *syncm, DirRegistry *registry,
                         std::shared_ptr<SnapSyncStat> &sync_stat,
                         std::queue<FileSyncMechanism *> *local_batch);
-  int64_t get_snap_id_attr(const std::string &dir_root,
-                           const std::string &attr);
+  int get_snap_id_attr(const std::string &dir_root, const std::string &attr,
+                       uint64_t *snap_id);
   int set_snap_id_attr(const std::string &dir_root, const std::string &attr,
                        uint64_t snap_id);
   void cleanup_idle_threads(std::unique_lock<ceph::mutex> &locker);
@@ -913,9 +980,8 @@ protected:
   bool ll_populate_remote_inode_with_diff_base();
   int ll_remote_file_op();
   int ll_unlink_cur_file_entry();
-  int ll_unlink_cur_dir_entry();
-  int ll_cleanup_remote_entry();
   int ll_remote_mkdir();
+  bool ll_may_be_replaced_file();
   int ll_propagate_deleted_entries(int &cache_size);
 };
 
@@ -942,18 +1008,21 @@ public:
                      std::shared_ptr<PeerReplayer::SyncEntry> &&cur_entry,
                      PeerReplayer::DirRegistry *registry,
                      std::shared_ptr<SnapSyncStat> &sync_stat,
-                     const PeerReplayer::FHandles &fh, PeerReplayer *replayer)
+                     const PeerReplayer::FHandles &fh, PeerReplayer *replayer,
+                     const std::shared_ptr<PeerReplayer::DeleteNode> &parent =
+                         nullptr,
+                     SyncMechanism *then = nullptr)
       : SyncMechanism(m_local, std::move(cur_entry), registry, sync_stat, fh,
-                      replayer) {}
-  LL_DeleteMechanism(MountRef m_local,
-                     const std::shared_ptr<PeerReplayer::SyncEntry> &cur_entry,
-                     PeerReplayer::DirRegistry *registry,
-                     std::shared_ptr<SnapSyncStat> &sync_stat,
-                     const PeerReplayer::FHandles &fh, PeerReplayer *replayer)
-      : SyncMechanism(m_local, cur_entry, registry, sync_stat, fh, replayer) {}
+                      replayer),
+        parent(parent), then(then) {}
 
 private:
+  std::shared_ptr<PeerReplayer::DeleteNode> parent;
+  std::unique_ptr<SyncMechanism> then;
   void finish(int r) override;
+  int delete_entry(bool *pending);
+  void put_node(std::shared_ptr<PeerReplayer::DeleteNode> node);
+  void run_next(std::unique_ptr<SyncMechanism> &next);
 };
 
 class FileSyncMechanism : public SyncMechanism {
@@ -981,6 +1050,7 @@ private:
   int sync_file();
   int ll_sync_file();
   int ll_copy_to_remote();
+  int ll_refresh_cur_stat();
   FileMirrorPool::FileWorker* file_worker;
 };
 
