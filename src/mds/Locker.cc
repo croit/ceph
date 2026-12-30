@@ -948,6 +948,14 @@ void Locker::create_lock_cache(MDRequestRef& mdr, CInode *diri, file_layout_t *d
     return;
   }
 
+  // The request can have got its locks while another MDS was auth for the inode:
+  // no auth pin was needed for that.  Without one, the lock cache would not be
+  // dropped when the inode is exported again.
+  if (auto stat = mdr->find_object_state(diri); !stat || !stat->auth_pinned) {
+    dout(10) << " dir inode is not auth pinned, noop" << dendl;
+    return;
+  }
+
   if (mdr->has_more() && !mdr->more()->peers.empty()) {
     dout(10) << " there are peers requests for " << *mdr << ", noop" << dendl;
     return;
