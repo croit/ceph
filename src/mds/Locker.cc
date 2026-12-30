@@ -3135,6 +3135,11 @@ bool Locker::check_inode_max_size(CInode *in, bool force_wrlock,
   if (update_size) {
     new_size = size = std::max(size, new_size);
     new_mtime = std::max(new_mtime, latest->mtime);
+    // This comes from the recovery of the file, which finds the time of the last
+    // write.  If somebody has set another time after that write, it has to stay.
+    if (latest->size == new_size && latest->time_warp_seq > 0 &&
+	new_mtime <= latest->ctime)
+      new_mtime = latest->mtime;
     if (latest->size == new_size && latest->mtime == new_mtime)
       update_size = false;
   }
