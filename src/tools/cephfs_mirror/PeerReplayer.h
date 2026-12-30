@@ -428,6 +428,7 @@ private:
   uint64_t remote_timeout = 0;
   uint64_t local_timeout = 0;
   uint64_t dir_scanning_thread = 3;
+  uint64_t remote_delete_threads = 64;
   bool remote_diff_base_upon_start = false;
   bool sync_latest_snapshot = false;
   uint64_t thread_pool_queue_size = 5000;
@@ -687,10 +688,12 @@ private:
 
   class DirSyncPool {
   public:
-    DirSyncPool(int num_threads, int qlimit, const std::string epath,
-                const Peer &m_peer, std::shared_ptr<SnapSyncStat> &sync_stat,
+    DirSyncPool(int num_threads, int max_deleters, int qlimit,
+                const std::string epath, const Peer &m_peer,
+                std::shared_ptr<SnapSyncStat> &sync_stat,
                 PeerReplayer *replayer, DirRegistry *registry)
-        : num_threads(num_threads), active(false), queued(0), qlimit(qlimit),
+        : num_threads(num_threads), max_deleters(max_deleters), active(false),
+          queued(0), qlimit(qlimit),
           epath(epath), m_peer(m_peer), sync_stat(sync_stat),
           replayer(replayer), registry(registry) {}
     void activate();
@@ -700,9 +703,14 @@ private:
                      std::queue<FileSyncMechanism *> *local_batch);
     void sync_direct(SyncMechanism *task, LocalSyncStat *local_stat,
                      std::queue<FileSyncMechanism *> *local_batch);
+    // for tasks that delete something on the remote side
+    void delete_anyway(SyncMechanism *task, LocalSyncStat *local_stat,
+                       std::queue<FileSyncMechanism *> *local_batch);
     void update_state(int thread_count);
+    void update_max_deleters(int _max_deleters);
     void dump_stats(Formatter *f) {
       f->dump_unsigned("dir_sync_queue_size", queued);
+      f->dump_unsigned("delete_queue_size", queued_deletes);
     }
     void update_qlimit(int _qlimit);
     void set_low_level(bool _low_level) { low_level = _low_level; }
@@ -712,6 +720,7 @@ private:
 
   private:
     struct DirScanner {
+      bool deleter = false; // works on delete_queue
       bool stop_called = true;
       bool active = false;
       std::thread worker;
@@ -725,19 +734,27 @@ private:
     };
     void run(DirScanner *dir_scanner);
     void start_scanner();
+    void start_deleter();
     void hand_over_batch(DirScanner *dir_scanner,
                          std::unique_lock<std::mutex> &lock);
     void drain_queue();
     bool _try_sync(SyncMechanism *task);
+    bool try_delete(SyncMechanism *task);
     int num_threads;
+    int max_deleters;
     std::queue<SyncMechanism *> sync_queue;
+    std::queue<SyncMechanism *> delete_queue;
     std::vector <DirScanner*> dir_scanners;
+    std::vector <DirScanner*> deleters; // started when they are needed
+    int idle_deleters = 0;
     bool active;
     std::condition_variable pick_cv;
+    std::condition_variable delete_cv;
     std::condition_variable hand_over_cv;
     int handing_over = 0; // batches on their way to the file pool
     std::mutex mtx;
     std::atomic<int> queued = 0; // size of sync_queue
+    std::atomic<int> queued_deletes = 0; // size of delete_queue
     std::atomic<int> qlimit;
     std::string epath;
     const Peer &m_peer; // just for using dout

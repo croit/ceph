@@ -123,6 +123,19 @@ options:
   services:
   - cephfs-mirror
   min: 1
+- name: cephfs_mirror_remote_delete_threads
+  type: uint
+  level: advanced
+  desc: maximum number of threads that delete entries on the remote filesystem
+  long_desc: maximum number of threads that delete entries on the remote filesystem,
+    for each directory that is being synchronized. These threads do nothing but wait
+    for the remote MDS, so with a long distance to the remote cluster this number
+    limits how fast a large directory tree disappears there. They are only started
+    when there is something to delete.
+  default: 64
+  services:
+  - cephfs-mirror
+  min: 1
 - name: cephfs_mirror_remote_diff_base_upon_start
   type: bool
   level: advanced

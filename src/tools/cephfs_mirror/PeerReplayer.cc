@@ -267,6 +267,8 @@ PeerReplayer::PeerReplayer(
   m_cct->get_perfcounters_collection()->add(m_perf_counters);
   dir_scanning_thread = g_ceph_context->_conf.get_val<uint64_t>(
       "cephfs_mirror_dir_scanning_thread");
+  remote_delete_threads = g_ceph_context->_conf.get_val<uint64_t>(
+      "cephfs_mirror_remote_delete_threads");
   thread_pool_queue_size = g_ceph_context->_conf.get_val<uint64_t>(
       "cephfs_mirror_thread_pool_queue_size");
   max_element_in_cache_per_thread = g_ceph_context->_conf.get_val<uint64_t>(
@@ -388,6 +390,15 @@ void PeerReplayer::handle_conf_change(const ConfigProxy &conf,
       }
     }
   }
+  if (changed.count("cephfs_mirror_remote_delete_threads")) {
+    remote_delete_threads = g_ceph_context->_conf.get_val<uint64_t>(
+        "cephfs_mirror_remote_delete_threads");
+    for (auto &[dir, registry] : m_registered) {
+      if (registry->sync_pool) {
+        registry->sync_pool->update_max_deleters(remote_delete_threads);
+      }
+    }
+  }
   if (changed.count("cephfs_mirror_thread_pool_queue_size")) {
     thread_pool_queue_size = g_ceph_context->_conf.get_val<uint64_t>(
         "cephfs_mirror_thread_pool_queue_size");
@@ -493,6 +504,7 @@ void PeerReplayer::handle_conf_change(const ConfigProxy &conf,
       << g_ceph_context->_conf.get_val<uint64_t>(
              "cephfs_mirror_file_sync_thread")
       << ", cephfs_mirror_dir_scanning_thread=" << dir_scanning_thread
+      << ", cephfs_mirror_remote_delete_threads=" << remote_delete_threads
       << ", cephfs_mirror_remote_diff_base_upon_start="
       << remote_diff_base_upon_start
       << ", cephfs_mirror_sync_latest_snapshot=" << sync_latest_snapshot
@@ -535,6 +547,7 @@ void PeerReplayer::handle_conf_change(const ConfigProxy &conf,
 const char **PeerReplayer::get_tracked_conf_keys() const {
   static const char *KEYS[] = {
       "cephfs_mirror_dir_scanning_thread",
+      "cephfs_mirror_remote_delete_threads",
       "cephfs_mirror_thread_pool_queue_size",
       "cephfs_mirror_max_element_in_cache_per_thread",
       "cephfs_mirror_sync_latest_snapshot",
@@ -2040,7 +2053,7 @@ int LL_DeleteMechanism::delete_entry(bool *pending) {
     d_entry->fh.ll_info.r_info.inode =
         create_inode_shared_ptr(replayer->m_remote_mount, r_inode_raw);
     ++node->pending;
-    registry->sync_pool->sync_anyway(
+    registry->sync_pool->delete_anyway(
         new LL_DeleteMechanism(replayer->m_local_mount, std::move(d_entry),
                                registry, sync_stat, fh, replayer, node),
         local_stat, local_batch);
@@ -2404,7 +2417,7 @@ int SyncMechanism::ll_propagate_deleted_entries(int &cache_size) {
       SyncMechanism *syncm =
           new LL_DeleteMechanism(replayer->m_local_mount, std::move(d_entry),
                                  registry, sync_stat, fh, replayer);
-      registry->sync_pool->sync_anyway(syncm, local_stat, local_batch);
+      registry->sync_pool->delete_anyway(syncm, local_stat, local_batch);
     } else if (extra_flags) {
       cur_entry->cache_map[d_name] =
           PeerReplayer::CacheInfo(std::move(p_inode), pstx);
@@ -3026,6 +3039,15 @@ void PeerReplayer::DirSyncPool::start_scanner() {
   dir_scanners.push_back(dir_scanner);
 }
 
+void PeerReplayer::DirSyncPool::start_deleter() {
+  auto deleter = new DirScanner();
+  deleter->deleter = true;
+  deleter->stop_called = false;
+  deleter->active = true;
+  deleter->worker = std::thread(&DirSyncPool::run, this, deleter);
+  deleters.push_back(deleter);
+}
+
 void PeerReplayer::DirSyncPool::activate() {
   std::scoped_lock lock(mtx);
   active = true;
@@ -3043,8 +3065,15 @@ void PeerReplayer::DirSyncPool::drain_queue() {
       sync_queue.pop();
       queued--;
     }
+    while (!delete_queue.empty()) {
+      auto &task = delete_queue.front();
+      task->complete(-1);
+      delete_queue.pop();
+      queued_deletes--;
+    }
   }
   pick_cv.notify_all();
+  delete_cv.notify_all();
 }
 
 // This can wait for room in the queue of the file pool, so do not hold the lock.
@@ -3068,9 +3097,12 @@ void PeerReplayer::DirSyncPool::hand_over_batch(
 // The scan is done.  After this, the file pool has all files.
 void PeerReplayer::DirSyncPool::sync_finish() {
   std::unique_lock<std::mutex> lock(mtx);
-  active = false; // so dir_scanners does not change any more
+  active = false; // so dir_scanners and deleters do not change any more
   for (auto &dir_scanner : dir_scanners) {
     hand_over_batch(dir_scanner, lock);
+  }
+  for (auto &deleter : deleters) {
+    hand_over_batch(deleter, lock);
   }
   hand_over_cv.wait(lock, [this] { return handing_over == 0; });
 
@@ -3081,6 +3113,9 @@ void PeerReplayer::DirSyncPool::sync_finish() {
 void PeerReplayer::DirSyncPool::deactivate() {
   std::unique_lock<std::mutex> lock(mtx);
   active = false;
+  // from now on they are all the same
+  dir_scanners.insert(dir_scanners.end(), deleters.begin(), deleters.end());
+  deleters.clear();
   for (auto& dir_scanner : dir_scanners) {
     dir_scanner->stop_called = true;
   }
@@ -3104,28 +3139,33 @@ void PeerReplayer::DirSyncPool::deactivate() {
 }
 
 void PeerReplayer::DirSyncPool::run(DirScanner *dir_scanner) {
+  const bool deleter = dir_scanner->deleter;
+  auto &queue = deleter ? delete_queue : sync_queue;
+  auto &cv = deleter ? delete_cv : pick_cv;
   while (true) {
     SyncMechanism *task;
     {
       std::unique_lock<std::mutex> lock(mtx);
-      if (sync_queue.empty() || dir_scanner->stop_called) {
+      if (queue.empty() || dir_scanner->stop_called) {
         // nothing to scan for now, do not keep the files until it is all done
         hand_over_batch(dir_scanner, lock);
       }
-      pick_cv.wait(lock, [this, &dir_scanner] {
-        return (dir_scanner->stop_called || !sync_queue.empty());
+      idle_deleters += deleter;
+      cv.wait(lock, [&queue, &dir_scanner] {
+        return (dir_scanner->stop_called || !queue.empty());
       });
+      idle_deleters -= deleter;
       if (dir_scanner->stop_called) {
         // there may be fewer threads now, but the sync goes on
         dir_scanner->active = false;
         dir_scanner->local_stat.flush(sync_stat->current_stat);
         break;
       }
-      task = sync_queue.front();
+      task = queue.front();
       task->local_stat = &dir_scanner->local_stat;
       task->local_batch = &dir_scanner->local_batch;
-      sync_queue.pop();
-      queued--;
+      queue.pop();
+      (deleter ? queued_deletes : queued)--;
     }
     task->complete(low_level);
   }
@@ -3154,6 +3194,35 @@ void PeerReplayer::DirSyncPool::sync_anyway(
     SyncMechanism *task, LocalSyncStat *local_stat,
     std::queue<FileSyncMechanism *> *local_batch) {
   if (!try_sync(task)) {
+    sync_direct(task, local_stat, local_batch);
+  }
+}
+
+bool PeerReplayer::DirSyncPool::try_delete(SyncMechanism *task) {
+  if (queued_deletes >= qlimit) {
+    return false; // only a hint without the lock, but that is enough
+  }
+  {
+    std::scoped_lock lock(mtx);
+    if (!active) {
+      return false;
+    }
+    task->sync_in_flight();
+    delete_queue.emplace(task);
+    queued_deletes++;
+    if (idle_deleters < (int)delete_queue.size() &&
+        (int)deleters.size() < max_deleters) {
+      start_deleter();
+    }
+  }
+  delete_cv.notify_one();
+  return true;
+}
+
+void PeerReplayer::DirSyncPool::delete_anyway(
+    SyncMechanism *task, LocalSyncStat *local_stat,
+    std::queue<FileSyncMechanism *> *local_batch) {
+  if (!try_delete(task)) {
     sync_direct(task, local_stat, local_batch);
   }
 }
@@ -3206,6 +3275,12 @@ void PeerReplayer::DirSyncPool::update_state(int thread_count) {
     dir_scanner->join();
     delete dir_scanner;
   }
+}
+
+// If there are more now, the others go on until the end of this sync.
+void PeerReplayer::DirSyncPool::update_max_deleters(int _max_deleters) {
+  std::scoped_lock lock(mtx);
+  max_deleters = _max_deleters;
 }
 
 void PeerReplayer::DirSyncPool::update_qlimit(int _qlimit) {
@@ -3784,7 +3859,7 @@ int DirSnapDiffSync::ll_go_next() {
       SyncMechanism *syncm = new LL_DeleteMechanism(
           replayer->m_local_mount, std::move(deleted_entry), registry,
           sync_stat, fh, replayer);
-      registry->sync_pool->sync_anyway(syncm, local_stat, local_batch);
+      registry->sync_pool->delete_anyway(syncm, local_stat, local_batch);
       continue;
     }
     std::shared_ptr<PeerReplayer::SyncEntry> d_entry =
@@ -4470,7 +4545,7 @@ int DirBruteDiffSync::ll_sync_current_entry() {
         new DirBruteDiffSync(replayer->m_local_mount, std::move(cur_entry),
                              registry, sync_stat, fh, replayer);
     cur_entry = nullptr;
-    registry->sync_pool->sync_direct(
+    registry->sync_pool->delete_anyway(
         new LL_DeleteMechanism(replayer->m_local_mount, std::move(d_entry),
                                registry, sync_stat, fh, replayer, nullptr, then),
         local_stat, local_batch);
@@ -4679,6 +4754,7 @@ int PeerReplayer::ll_do_synchronize(const std::string &dir_root,
       << g_ceph_context->_conf.get_val<uint64_t>(
              "cephfs_mirror_file_sync_thread")
       << ", cephfs_mirror_dir_scanning_thread=" << dir_scanning_thread
+      << ", cephfs_mirror_remote_delete_threads=" << remote_delete_threads
       << ", cephfs_mirror_remote_diff_base_upon_start="
       << remote_diff_base_upon_start
       << ", cephfs_mirror_sync_latest_snapshot=" << sync_latest_snapshot
@@ -4757,8 +4833,8 @@ int PeerReplayer::ll_do_synchronize(const std::string &dir_root,
   registry->sync_start(file_mirror_pool.sync_start(dir_root, sync_stat, true));
   sync_stat->start(rfiles, rbytes);
   registry->sync_pool = std::make_unique<DirSyncPool>(
-      dir_scanning_thread, thread_pool_queue_size, dir_root, m_peer, sync_stat,
-      this, registry);
+      dir_scanning_thread, remote_delete_threads, thread_pool_queue_size,
+      dir_root, m_peer, sync_stat, this, registry);
   registry->sync_pool->set_low_level(true);
   registry->sync_pool->activate();
   lock.unlock();
@@ -4845,6 +4921,7 @@ int PeerReplayer::do_synchronize(const std::string &dir_root, const Snapshot &cu
       << g_ceph_context->_conf.get_val<uint64_t>(
              "cephfs_mirror_file_sync_thread")
       << ", cephfs_mirror_dir_scanning_thread=" << dir_scanning_thread
+      << ", cephfs_mirror_remote_delete_threads=" << remote_delete_threads
       << ", cephfs_mirror_remote_diff_base_upon_start="
       << remote_diff_base_upon_start
       << ", cephfs_mirror_sync_latest_snapshot=" << sync_latest_snapshot
@@ -4950,8 +5027,8 @@ int PeerReplayer::do_synchronize(const std::string &dir_root, const Snapshot &cu
   registry->sync_start(file_mirror_pool.sync_start(dir_root, sync_stat));
   sync_stat->start(rfiles, rbytes);
   registry->sync_pool = std::make_unique<DirSyncPool>(
-      dir_scanning_thread, thread_pool_queue_size, dir_root, m_peer, sync_stat,
-      this, registry);
+      dir_scanning_thread, remote_delete_threads, thread_pool_queue_size,
+      dir_root, m_peer, sync_stat, this, registry);
   registry->sync_pool->activate();
   lock.unlock();
 
