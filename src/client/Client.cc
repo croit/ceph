@@ -5785,7 +5785,13 @@ void Client::_try_to_trim_inode(Inode *in, bool sched_inval)
         //        so in->dentries doesn't always reflect the state of kernel's dcache.
         _schedule_invalidate_dentry_callback(dn, true);
       }
+      Inode *diri = dn->dir->parent_inode;
       unlink(dn, true, true);
+      // The name can still be there: a file that has been replaced by a rename
+      // can have other hard links.  Do not take the null dentry for the answer,
+      // ask the MDS.
+      dn->cap_shared_gen = -1;
+      clear_dir_complete_and_ordered(diri, true);
     }
   }
 }
