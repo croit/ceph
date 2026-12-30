@@ -3965,6 +3965,18 @@ int CInode::encode_inodestat(bufferlist& bl, Session *session,
     cap->last_rsize = file_i->rstat.rsize();
   }
 
+  // What we have are the attributes of the live inode, if this is not valid.  No
+  // sequence number may tell the client that they are newer than the right ones,
+  // which it gets when it asks the auth MDS.
+  const uint32_t time_warp_seq = valid ? file_i->time_warp_seq : 0;
+  const uint32_t truncate_seq = valid ? file_i->truncate_seq : 0;
+  const uint64_t change_attr = valid ? any_i->change_attr : 0;
+  if (!valid) {
+    version = 0;
+    inline_version = 0;
+    inline_data.clear();
+  }
+
   // auth
   const mempool_inode *auth_i = pauth ? pi:oi;
 
@@ -3982,7 +3994,7 @@ int CInode::encode_inodestat(bufferlist& bl, Session *session,
       (getattr_caps & CEPH_CAP_XATTR_SHARED)) { // client requests xattrs
     if (!pxattrs)
       pxattrs = pxattr ? get_projected_xattrs().get() : get_xattrs().get();
-    xattr_version = xattr_i->xattr_version;
+    xattr_version = valid ? xattr_i->xattr_version : 0;
   } else {
     xattr_version = 0;
   }
@@ -4166,11 +4178,11 @@ int CInode::encode_inodestat(bufferlist& bl, Session *session,
     encode(any_i->ctime, bl);
     encode(file_i->mtime, bl);
     encode(file_i->atime, bl);
-    encode(file_i->time_warp_seq, bl);
+    encode(time_warp_seq, bl);
     encode(file_i->size, bl);
     encode(max_size, bl);
     encode(file_i->truncate_size, bl);
-    encode(file_i->truncate_seq, bl);
+    encode(truncate_seq, bl);
     encode(auth_i->mode, bl);
     encode((uint32_t)auth_i->uid, bl);
     encode((uint32_t)auth_i->gid, bl);
@@ -4191,7 +4203,7 @@ int CInode::encode_inodestat(bufferlist& bl, Session *session,
     encode(policy_i->quota, bl);
     encode(layout.pool_ns, bl);
     encode(any_i->btime, bl);
-    encode(any_i->change_attr, bl);
+    encode(change_attr, bl);
     encode(file_i->export_pin, bl);
     encode(snap_btime, bl);
     encode(file_i->rstat.rsnaps, bl);
@@ -4218,11 +4230,11 @@ int CInode::encode_inodestat(bufferlist& bl, Session *session,
     encode(any_i->ctime, bl);
     encode(file_i->mtime, bl);
     encode(file_i->atime, bl);
-    encode(file_i->time_warp_seq, bl);
+    encode(time_warp_seq, bl);
     encode(file_i->size, bl);
     encode(max_size, bl);
     encode(file_i->truncate_size, bl);
-    encode(file_i->truncate_seq, bl);
+    encode(truncate_seq, bl);
     encode(auth_i->mode, bl);
     encode((uint32_t)auth_i->uid, bl);
     encode((uint32_t)auth_i->gid, bl);
@@ -4253,7 +4265,7 @@ int CInode::encode_inodestat(bufferlist& bl, Session *session,
     }
     if (conn->has_feature(CEPH_FEATURE_FS_BTIME)) {
       encode(any_i->btime, bl);
-      encode(any_i->change_attr, bl);
+      encode(change_attr, bl);
     }
   }
 
