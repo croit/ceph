@@ -1322,13 +1322,13 @@ void Client::update_dentry_lease(Dentry *dn, LeaseStat *dlease, utime_t from, Me
   ceph_assert(dn);
 
   if (dlease->mask & CEPH_LEASE_VALID) {
-    if (dttl > dn->lease_ttl) {
+    if (dttl > dn->lease_ttl || dn->lease_gen != session->lease_gen) {
       ldout(cct, 10) << "got dentry lease on " << dn->name
 	       << " dur " << dlease->duration_ms << "ms ttl " << dttl << dendl;
       dn->lease_ttl = dttl;
       dn->lease_mds = session->mds_num;
       dn->lease_seq = dlease->seq;
-      dn->lease_gen = session->cap_gen;
+      dn->lease_gen = session->lease_gen;
     }
   }
   dn->cap_shared_gen = dn->dir->parent_inode->shared_gen;
@@ -2471,6 +2471,7 @@ MetaSessionRef Client::_open_mds_session(mds_rank_t mds)
       std::forward_as_tuple(new MetaSession(mds, messenger->connect_to_mds(addrs), addrs)));
   ceph_assert(em.second); /* not already present */
   auto session = em.first->second;
+  drop_dentry_leases(session.get());
 
   auto m = make_message<MClientSession>(CEPH_SESSION_REQUEST_OPEN);
   m->metadata = metadata;
@@ -2574,6 +2575,7 @@ void Client::handle_client_session(const MConstRef<MClientSession>& m)
   case CEPH_SESSION_STALE:
     // invalidate session caps/leases
     session->cap_gen++;
+    drop_dentry_leases(session.get());
     session->cap_ttl = ceph_clock_now();
     session->cap_ttl -= 1;
     renew_caps(session.get());
@@ -3266,6 +3268,10 @@ void Client::send_reconnect(MetaSession *session)
   session->readonly = false;
 
   session->release.reset();
+
+  // The new MDS restores our caps, but it does not know the leases.  It would not
+  // tell us when somebody else changes one of these names.
+  drop_dentry_leases(session);
 
   // reset my cap seq number
   session->seq = 0;
@@ -7485,13 +7491,13 @@ bool Client::_dentry_valid(const Dentry *dn)
   if (dn->lease_mds >= 0 && dn->lease_ttl > now &&
       mds_sessions.count(dn->lease_mds)) {
     auto s = mds_sessions.at(dn->lease_mds);
-    if (s->cap_ttl > now && s->cap_gen == dn->lease_gen) {
+    if (s->cap_ttl > now && s->lease_gen == dn->lease_gen) {
       dlease_hit();
       return true;
     }
 
-    ldout(cct, 20) << " bad lease, cap_ttl " << s->cap_ttl << ", cap_gen " << s->cap_gen
-                   << " vs lease_gen " << dn->lease_gen << dendl;
+    ldout(cct, 20) << " bad lease, cap_ttl " << s->cap_ttl << ", lease_gen "
+                   << s->lease_gen << " vs " << dn->lease_gen << dendl;
   }
 
   dlease_miss();

@@ -21,6 +21,9 @@ struct MetaSession {
   ConnectionRef con;
   version_t seq = 0;
   uint64_t cap_gen = 0;
+  // Leases for dentries are only good if they have this number.  It is another one
+  // for each session, and after the MDS has forgotten the leases.
+  uint64_t lease_gen = 0;
   utime_t cap_ttl, last_cap_renew_request;
   uint64_t cap_renew_seq = 0;
   entity_addrvec_t addrs;

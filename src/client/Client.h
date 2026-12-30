@@ -985,6 +985,7 @@ protected:
   void _kick_stale_sessions();
   void handle_client_session(const MConstRef<MClientSession>& m);
   void send_reconnect(MetaSession *s);
+  void drop_dentry_leases(MetaSession *s) { s->lease_gen = ++last_lease_gen; }
   void resend_unsafe_requests(MetaSession *s);
   void wait_unsafe_requests();
 
@@ -1644,6 +1645,7 @@ private:
 
   // mds requests
   ceph_tid_t last_tid = 0;
+  uint64_t last_lease_gen = 0;
   ceph_tid_t oldest_tid = 0; // oldest incomplete mds request, excluding setfilelock requests
   map<ceph_tid_t, MetaRequest*> mds_requests;
 
