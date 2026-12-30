@@ -105,7 +105,7 @@ private:
   RadosRef m_local;
   std::unique_ptr<ServiceDaemon> m_service_daemon;
 
-  PerfCounters *m_perf_counters;
+  PerfCounters *m_perf_counters = nullptr;
   FileMirrorPool file_mirror_pool;
 
   int init_mon_client();

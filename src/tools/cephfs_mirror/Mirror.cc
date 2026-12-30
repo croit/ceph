@@ -314,7 +314,9 @@ int Mirror::init(std::string &reason) {
 void Mirror::shutdown() {
   dout(20) << dendl;
   m_stopping = true;
-  m_cluster_watcher->shutdown();
+  if (m_cluster_watcher) {
+    m_cluster_watcher->shutdown();
+  }
   m_cond.notify_all();
 
   PerfCounters *perf_counters = nullptr;
@@ -369,6 +371,7 @@ void Mirror::handle_enable_mirroring(const Filesystem &filesystem,
     m_service_daemon->add_or_update_fs_attribute(filesystem.fscid,
                                                  SERVICE_DAEMON_MIRROR_ENABLE_FAILED_KEY,
                                                  true);
+    mirror_action.fs_mirror->set_peers(peers);
     if (m_perf_counters) {
       m_perf_counters->inc(l_cephfs_mirror_file_systems_mirror_enable_failures);
     }

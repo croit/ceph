@@ -442,6 +442,10 @@ void FSMirror::add_peer(const Peer &peer) {
 
   std::scoped_lock locker(m_lock);
   m_all_peers.emplace(peer);
+  if (m_init_failed) {
+    // there may be no mount, the next instance starts the replayer
+    return;
+  }
   if (m_peer_replayers.find(peer) != m_peer_replayers.end()) {
     return;
   }

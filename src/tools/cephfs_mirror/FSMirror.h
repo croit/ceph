@@ -93,6 +93,12 @@ public:
     return m_all_peers;
   }
 
+  // If this instance could not be started, the next attempt takes them from here.
+  void set_peers(const Peers &peers) {
+    std::scoped_lock locker(m_lock);
+    m_all_peers = peers;
+  }
+
   std::string get_instance_addr() {
     std::scoped_lock locker(m_lock);
     return m_addrs;
@@ -171,7 +177,7 @@ private:
 
   MountRef m_mount = nullptr;
 
-  PerfCounters *m_perf_counters;
+  PerfCounters *m_perf_counters = nullptr;
 
   int init_replayer(PeerReplayer *peer_replayer);
   void shutdown_replayer(PeerReplayer *peer_replayer);
