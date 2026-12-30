@@ -1815,10 +1815,18 @@ CDentry *CDir::_load_dentry(
    * the cache.
    */
   CDentry *dn;
-  if (stale)
+  if (stale) {
     dn = lookup_exact_snap(dname, last);
-  else
+  } else {
     dn = lookup(dname, last);
+    if (dn && dn->last != last && dn->get_linkage()->is_null()) {
+      // It says that the name did not exist later.  Do not let it hide the
+      // dentry of a snapshot.
+      dout(10) << "_fetched had later null dentry " << *dn << dendl;
+      dn->first = last + 1;
+      dn = nullptr;
+    }
+  }
 
   if (type == 'L' || type == 'l') {
     // hard link

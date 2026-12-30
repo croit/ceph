@@ -8720,8 +8720,12 @@ int MDCache::path_traverse(MDRequestRef& mdr, MDSContextFactory& cf,
 	    curdir->add_waiter(CDir::WAIT_UNFREEZE, cf.build());
 	    return 1;
 	  } else {
-	    // create a null dentry
-	    dn = curdir->add_null_dentry(path[depth]);
+	    // Create a null dentry.  The name does not exist now, but that says
+	    // nothing about the existing snapshots.  Their dentries may have been
+	    // trimmed from the cache: a null dentry that covers them would hide
+	    // them, also from the next fetch of the dirfrag.
+	    dn = curdir->add_null_dentry(path[depth],
+					 get_global_snaprealm()->get_newest_seq() + 1);
 	    dout(20) << " added null " << *dn << dendl;
 
 	    if (rdlock_path) {
@@ -10798,7 +10802,9 @@ void MDCache::handle_discover(const cref_t<MDiscover> &dis)
       dout(7) << "dentry " << dis->get_dentry(i) << " dne, returning null in "
 	      << *curdir << dendl;
       if (snapid == CEPH_NOSNAP)
-	dn = curdir->add_null_dentry(dis->get_dentry(i));
+	// must not cover the existing snapshots, see path_traverse()
+	dn = curdir->add_null_dentry(dis->get_dentry(i),
+				     get_global_snaprealm()->get_newest_seq() + 1);
       else
 	dn = curdir->add_null_dentry(dis->get_dentry(i), snapid, snapid);
     }
