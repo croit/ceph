@@ -12193,8 +12193,11 @@ void Server::wait_for_snapflush(MDRequestRef& mdr, CDir *dir, CDentry *dn,
 
   MDSGatherBuilder gather(g_ceph_context);
   for (auto& f : files) {
-    if (mds->locker->gather_snapflush(f, can_wait ? &gather : nullptr))
+    if (mds->locker->gather_snapflush(f, can_wait ? &gather : nullptr,
+				      mdr->snapflushed_locks[f->vino()])) {
       mdr->snapflushed.insert(f->vino());
+      mdr->snapflushed_locks.erase(f->vino());
+    }
   }
   if (!can_wait)
     return;

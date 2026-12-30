@@ -430,6 +430,8 @@ struct MDRequestImpl : public MutationImpl {
   // files for which clients have flushed since the request came, see
   // Server::wait_for_snapflush()
   std::set<vinodeno_t> snapflushed;
+  // those for which only one of the two locks was in SYNC so far
+  std::map<vinodeno_t, int> snapflushed_locks;
 
   CInode *tracei = nullptr;
   CDentry *tracedn = nullptr;

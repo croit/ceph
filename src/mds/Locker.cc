@@ -3402,11 +3402,16 @@ bool Locker::is_snapflushed(CInode *in) const
  * Ask the clients for it, and add what we have to wait for to the gather, if
  * there is one.
  *
- * Returns true if is_snapflushed() is true then, or was true for a moment.  A
- * client that has the file open for writing can get its caps back at once.  But
- * what it changes from then on is not part of these snapshots.
+ * Returns true if we know everything then.  A client that has the file open for
+ * writing can get its caps back at once.  But what it changes from then on is
+ * not part of these snapshots.
+ *
+ * @flushed has the locks that were in SYNC since the caller waits.  Each of them
+ * counts on its own: if the client wants the file for itself, they leave SYNC at
+ * once.  When this needs an answer from another client or MDS, there may never
+ * be a moment with both in SYNC.
  */
-bool Locker::gather_snapflush(CInode *in, MDSGatherBuilder *gather)
+bool Locker::gather_snapflush(CInode *in, MDSGatherBuilder *gather, int& flushed)
 {
   if (!in->can_auth_pin()) {
     // A lock that has to gather needs an auth pin.
@@ -3438,25 +3443,26 @@ bool Locker::gather_snapflush(CInode *in, MDSGatherBuilder *gather)
     return true;
   }
 
-  bool done = true;
   for (int type : {CEPH_LOCK_IFILE, CEPH_LOCK_IAUTH}) {
+    if (flushed & type)
+      continue;
     SimpleLock *lock = in->get_lock(type);
-    if (lock->get_state() == LOCK_SYNC)
+    if (lock->get_state() != LOCK_SYNC)
+      _rdlock_kick(lock, true);   // ** as_anon, we want SYNC, not XSYN **
+    if (lock->get_state() == LOCK_SYNC) {
+      flushed |= type;
       continue;
-    _rdlock_kick(lock, true);   // ** as_anon, we want SYNC, not XSYN **
-    if (lock->get_state() == LOCK_SYNC)
-      continue;
+    }
     if (lock->is_stable()) {
       // Somebody who had waited for it has moved it on.  Nothing would wake us
       // up, so let the caller try again.
-      done = false;
       continue;
     }
-    if (lock->get_next_state() != LOCK_SYNC)
-      done = false;
+    if (lock->get_next_state() == LOCK_SYNC)
+      flushed |= type;   // when we have waited for it
     wait_for(lock);
   }
-  return done;
+  return flushed == (CEPH_LOCK_IFILE | CEPH_LOCK_IAUTH);
 }
 
 void Locker::snapflush_nudge(CInode *in)

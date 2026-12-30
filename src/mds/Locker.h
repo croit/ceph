@@ -194,7 +194,7 @@ public:
   SimpleLock *kick_snapflush(CInode *in);
   void kick_snapflushes(CDir *dir, bool subtree);
   bool is_snapflushed(CInode *in) const;
-  bool gather_snapflush(CInode *in, MDSGatherBuilder *gather);
+  bool gather_snapflush(CInode *in, MDSGatherBuilder *gather, int& flushed);
   void snapflush_nudge(CInode *in);
   void mark_need_snapflush_inode(CInode *in);
   bool is_revoking_any_caps_from(client_t client);
