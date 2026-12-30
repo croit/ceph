@@ -38,7 +38,7 @@ class FSPolicy:
             self.fspolicy = fspolicy
 
         def handle_instances(self, added, removed):
-            self.fspolicy.update_instances(added, removed)
+            self.fspolicy.queue_update_instances(added, removed)
 
     def __init__(self, mgr, ioctx, filesystem, global_dir_balancer):
         self.mgr = mgr
@@ -206,6 +206,23 @@ class FSPolicy:
         log.debug(f'async request_id: {request_id}')
         request.send()
 
+    # rados delivers all completions, and the acks of all notifies, from a single
+    # thread. That thread must not wait for our lock: whoever holds it can be
+    # waiting for a completion (see remove_dir), and nobody would ever deliver it.
+    # So let the finisher do what needs the lock.
+    def queue_update_instances(self, added, removed):
+        self.op_tracker.start_async_op()
+        self.finisher.queue(self.handle_instances_changed, [added, removed])
+
+    def queue_peer_ack(self, dir_path, r):
+        self.finisher.queue(self.handle_peer_ack, [dir_path, r])
+
+    def handle_instances_changed(self, added, removed):
+        try:
+            self.update_instances(added, removed)
+        finally:
+            self.op_tracker.finish_async_op()
+
     def update_instances(self, added, removed):
         logging.debug(f'update_instances: added={added}, removed={removed}')
         for instance_id, addr in removed.items():
@@ -308,7 +325,7 @@ class FSPolicy:
                 self.update_mapping(update_map, removals, callback=self.continue_action)
             for dir_path, message in notifies.items():
                 self.op_tracker.start_async_op()
-                self.notifier.notify(dir_path, message, self.handle_peer_ack)
+                self.notifier.notify(dir_path, message, self.queue_peer_ack)
             self.dir_paths.clear()
 
     def add_dir(self, dir_path):

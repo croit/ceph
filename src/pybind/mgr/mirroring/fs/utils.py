@@ -97,12 +97,13 @@ class _ThreadWrapper(threading.Thread):
                     q = self.q.copy()
                     self.q.clear()
                     self.lock.release()
-                    try:
-                        for item in q:
+                    for item in q:
+                        # an error in one of them must not drop the others
+                        try:
                             log.debug(f'calling {item[0]} params {item[1]}')
                             item[0](*item[1])
-                    except Exception as e:
-                        log.warn(f'callback exception: {e}')
+                        except Exception as e:
+                            log.warn(f'callback exception: {e}')
                     self.lock.acquire()
         except Exception as e:
             log.info(f'threading exception: {e}')
