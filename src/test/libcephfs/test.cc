@@ -3983,6 +3983,74 @@ TEST(LibCephFS, SnapWithDataInCache) {
   ceph_shutdown(cmount);
 }
 
+// A new owner clears suid and sgid, but not if the caller also sets the mode.
+TEST(LibCephFS, SetattrOwnerAndMode) {
+  struct ceph_mount_info *cmount[2];
+  for (auto &m : cmount) {
+    ASSERT_EQ(0, ceph_create(&m, NULL));
+    ASSERT_EQ(0, ceph_conf_read_file(m, NULL));
+    ASSERT_EQ(0, ceph_conf_parse_env(m, NULL));
+    ASSERT_EQ(0, ceph_conf_set(m, "client_permissions", "false"));
+    ASSERT_EQ(0, ceph_mount(m, "/"));
+  }
+
+  char path[64];
+  sprintf(path, "setattr_owner_and_mode_%d", getpid());
+  int fd = ceph_open(cmount[0], path, O_CREAT|O_RDWR, 0644);
+  ASSERT_LE(0, fd);
+  ASSERT_EQ(0, ceph_close(cmount[0], fd));
+  ASSERT_EQ(0, ceph_chmod(cmount[0], path, 06755));
+  ASSERT_EQ(0, ceph_sync_fs(cmount[0]));
+
+  // the other client knows the mode, but cannot change it without the MDS
+  struct ceph_statx stx;
+  ASSERT_EQ(0, ceph_statx(cmount[1], path, &stx, CEPH_STATX_MODE|CEPH_STATX_GID, 0));
+  ASSERT_EQ(06755u, stx.stx_mode & 07777u);
+  stx.stx_gid += 1;
+  ASSERT_EQ(0, ceph_setattrx(cmount[1], path, &stx,
+                             CEPH_SETATTR_MODE|CEPH_SETATTR_GID, 0));
+  auto gid = stx.stx_gid;
+  for (auto &m : cmount) {
+    ASSERT_EQ(0, ceph_statx(m, path, &stx, CEPH_STATX_MODE|CEPH_STATX_GID, 0));
+    ASSERT_EQ(gid, stx.stx_gid);
+    ASSERT_EQ(06755u, stx.stx_mode & 07777u);
+  }
+
+  ASSERT_EQ(0, ceph_unlink(cmount[0], path));
+  for (auto &m : cmount) {
+    ceph_shutdown(m);
+  }
+}
+
+// The client can keep a new mtime of a directory for some seconds.  A new file in it
+// still changes the mtime, that comes from the MDS.
+TEST(LibCephFS, MtimeOfDirAfterCreate) {
+  struct ceph_mount_info *cmount;
+  ASSERT_EQ(0, ceph_create(&cmount, NULL));
+  ASSERT_EQ(0, ceph_conf_read_file(cmount, NULL));
+  ASSERT_EQ(0, ceph_conf_parse_env(cmount, NULL));
+  ASSERT_EQ(0, ceph_mount(cmount, NULL));
+
+  std::string dir = "/mtime_of_dir_" + std::to_string(getpid());
+  std::string file = dir + "/file";
+  ASSERT_EQ(0, ceph_mkdir(cmount, dir.c_str(), 0777));
+  struct ceph_statx stx;
+  memset(&stx, 0, sizeof(stx));
+  stx.stx_mtime.tv_sec = 1000;
+  ASSERT_EQ(0, ceph_setattrx(cmount, dir.c_str(), &stx, CEPH_SETATTR_MTIME, 0));
+  ASSERT_EQ(0, ceph_statx(cmount, dir.c_str(), &stx, CEPH_STATX_MTIME, 0));
+  ASSERT_EQ(1000, stx.stx_mtime.tv_sec);
+  int fd = ceph_open(cmount, file.c_str(), O_CREAT|O_WRONLY, 0666);
+  ASSERT_LE(0, fd);
+  ASSERT_EQ(0, ceph_close(cmount, fd));
+  ASSERT_EQ(0, ceph_statx(cmount, dir.c_str(), &stx, CEPH_STATX_MTIME, 0));
+  ASSERT_LT(1000, stx.stx_mtime.tv_sec);
+
+  ASSERT_EQ(0, ceph_unlink(cmount, file.c_str()));
+  ASSERT_EQ(0, ceph_rmdir(cmount, dir.c_str()));
+  ceph_shutdown(cmount);
+}
+
 /*
  * A file with hard links has the snapshots of all directories, and only those of its
  * own directory when the links are gone.  So the client goes back to an older list
