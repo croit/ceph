@@ -8140,6 +8140,22 @@ bool Client::make_absolute_path_string(const InodeRef& in, std::string& path)
   return true;
 }
 
+// mds_check_access() looks at the path only if one of our caps is for a path.  If there
+// is none, the check also works for an inode whose path is unknown: all inodes in a
+// snapshot, and those whose dentry has been trimmed.  False: only the MDS can tell.
+bool Client::get_path_for_access_check(const InodeRef& in, std::string& path)
+{
+  if (make_absolute_path_string(in, path)) {
+    return true;
+  }
+  for (const auto& auth : cap_auths) {
+    if (!auth.match.path.empty()) {
+      return false;
+    }
+  }
+  return true;
+}
+
 int Client::_do_setattr(Inode *in, struct ceph_statx *stx, int mask,
 			const UserPerm& perms, InodeRef *inp,
 			std::vector<uint8_t>* aux)
@@ -8182,7 +8198,7 @@ int Client::_do_setattr(Inode *in, struct ceph_statx *stx, int mask,
   int res;
   {
     std::string path;
-    if (make_absolute_path_string(in, path)) {
+    if (get_path_for_access_check(in, path)) {
       ldout(cct, 20) << " absolute path: " << path << dendl;
       res = mds_check_access(path, perms, MAY_WRITE);
       if (res) {
@@ -10428,7 +10444,7 @@ int Client::_open(const InodeRef& in, int flags, mode_t mode, Fh **fhp,
     }
 
     std::string path;
-    if (make_absolute_path_string(in, path)) {
+    if (get_path_for_access_check(in, path)) {
       ldout(cct, 20) << __func__ << " absolute path: " << path << dendl;
       result = mds_check_access(path, perms, mask);
       if (result) {
