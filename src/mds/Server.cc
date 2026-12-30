@@ -4460,6 +4460,14 @@ void Server::_lookup_snap_ino(MDRequestRef& mdr)
   dout(7) << "lookup_snap_ino " << vino << " parent " << parent_ino << " hash " << hash << dendl;
 
   CInode *in = mdcache->lookup_snap_inode(vino);
+  if (CInode *any = in ? in : mdcache->get_inode(vino.ino);
+      any && !any->state_test(CInode::STATE_PURGING)) {
+    // Only the auth MDS knows which versions of the inode the snapshots have, and
+    // their attributes.  And the client may have no path to ask for them later.
+    CF_MDS_RetryRequestFactory cf(mdcache, mdr, true);
+    if (mdcache->maybe_request_forward_to_auth(mdr, cf, any))
+      return;
+  }
   if (!in) {
     in = mdcache->get_inode(vino.ino);
     if (in) {
@@ -4475,6 +4483,16 @@ void Server::_lookup_snap_ino(MDRequestRef& mdr)
   }
 
   if (in) {
+    // The client has no path to ask again.  So let other clients flush what the
+    // snapshot needs, and give it all caps for reading.
+    MutationImpl::LockOpVec lov;
+    lov.add_rdlock(&in->linklock);
+    lov.add_rdlock(&in->authlock);
+    lov.add_rdlock(&in->xattrlock);
+    lov.add_rdlock(&in->filelock);
+    if (!mds->locker->acquire_locks(mdr, lov))
+      return;
+
     dout(10) << "reply to lookup_snap_ino " << *in << dendl;
     mdr->snapid = vino.snapid;
     mdr->tracei = in;
