@@ -3905,7 +3905,7 @@ void Client::send_cap(Inode *in, MetaSession *session, Cap *cap,
   snapid_t follows = 0;
 
   if (flush)
-    follows = in->snaprealm->get_snap_context().seq;
+    follows = std::max(in->snaprealm->get_snap_context().seq, in->newest_snap);
 
   auto m = make_message<MClientCaps>(op,
 				   in->ino,
@@ -4181,12 +4181,25 @@ void Client::queue_cap_snap(Inode *in, SnapContext& old_snapc)
   int dirty = in->caps_dirty();
   ldout(cct, 10) << __func__ << " " << *in << " snapc " << old_snapc << " used " << ccap_string(used) << dendl;
 
+  // The inode can move to a snaprealm with an older snap context.  A file with hard
+  // links has the snapshots of all directories, and only those of its own directory
+  // when the links are gone.  So old_snapc can be the same again, or older, than
+  // when we have been here before.  Do not go back in time with it.
+  const auto& snaps = in->snaprealm->get_snap_context().snaps;
+  snapid_t newest = snaps.empty() ? snapid_t(0) : snaps[0];
+  snapid_t follows = std::max(snapid_t(old_snapc.seq), in->newest_snap);
+  if (newest <= follows) {
+    ldout(cct, 10) << __func__ << " no snapshot after " << follows << " for " << *in << dendl;
+    return;
+  }
+  in->newest_snap = newest;
+
   if (in->cap_snaps.size() &&
       in->cap_snaps.rbegin()->second.writing) {
     ldout(cct, 10) << __func__ << " already have pending cap_snap on " << *in << dendl;
     return;
   } else if (dirty || (used & CEPH_CAP_FILE_WR)) {
-    const auto &capsnapem = in->cap_snaps.emplace(std::piecewise_construct, std::make_tuple(old_snapc.seq), std::make_tuple(in));
+    const auto &capsnapem = in->cap_snaps.emplace(std::piecewise_construct, std::make_tuple(follows), std::make_tuple(in));
     ceph_assert(capsnapem.second); /* element inserted */
     CapSnap &capsnap = capsnapem.first->second;
     capsnap.context = old_snapc;

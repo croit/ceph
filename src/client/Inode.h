@@ -220,6 +220,9 @@ struct Inode : RefCountedObject {
   xlist<Inode*>::item snaprealm_item;
   InodeRef snapdir_parent;  // only if we are a snapdir inode
   std::map<snapid_t,CapSnap> cap_snaps;   // pending flush to mds
+  // What we have not flushed yet, except for cap_snaps, has changed after this
+  // snapshot, see Client::queue_cap_snap().
+  snapid_t newest_snap = 0;
 
   //int open_by_mode[CEPH_FILE_MODE_NUM];
   std::map<int,int> open_by_mode;
