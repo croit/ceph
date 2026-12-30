@@ -4178,6 +4178,14 @@ void Client::queue_cap_snap(Inode *in, SnapContext& old_snapc)
     } else {
       finish_cap_snap(in, capsnap, used);
     }
+  } else if (used & CEPH_CAP_FILE_BUFFER) {
+    // The MDS has the attributes already, but there still is data in the cache
+    // that belongs to the snapshot.  Start to write it now.  The object cacher
+    // merges dirty buffers without looking at their snap contexts: together
+    // with a later write, the old data would be missing in the snapshot, or the
+    // new data would get into it.
+    ldout(cct, 10) << __func__ << " WRBUFFER used, flush it on " << *in << dendl;
+    _flush(in, new C_Client_FlushComplete(this, in));
   } else {
     ldout(cct, 10) << __func__ << " not dirty|writing on " << *in << dendl;
   }
