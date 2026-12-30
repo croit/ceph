@@ -567,16 +567,19 @@ int MDSDaemon::init()
   dout(10) << sizeof(Capability) << "\tCapability" << dendl;
   dout(10) << sizeof(xlist<void*>::item) << "\txlist<>::item" << dendl;
 
-  // Ensure beacons are processed ahead of most other dispatchers.
-  messenger->add_dispatcher_head(&beacon, Dispatcher::PRIORITY_HIGH);
-  // order last as MDSDaemon::ms_dispatch2 first acquires the mds_lock
-  messenger->add_dispatcher_head(this, Dispatcher::PRIORITY_LOW);
-
   // init monc
   monc->set_messenger(messenger);
 
   monc->set_want_keys(CEPH_ENTITY_TYPE_MON | CEPH_ENTITY_TYPE_OSD |
                       CEPH_ENTITY_TYPE_MDS | CEPH_ENTITY_TYPE_MGR);
+
+  // The messenger accepts connections as soon as it has a dispatcher, and there may be
+  // clients waiting that want to reconnect.  So monc has to be the first dispatcher.  It
+  // adds itself when it is able to check who they are.
+  messenger->set_auth_client(monc);
+  messenger->set_auth_server(monc);
+  monc->set_handle_authentication_dispatcher(this);
+
   int r = 0;
   r = monc->init();
   if (r < 0) {
@@ -587,9 +590,10 @@ int MDSDaemon::init()
     return r;
   }
 
-  messenger->set_auth_client(monc);
-  messenger->set_auth_server(monc);
-  monc->set_handle_authentication_dispatcher(this);
+  // Ensure beacons are processed ahead of most other dispatchers.
+  messenger->add_dispatcher_tail(&beacon, Dispatcher::PRIORITY_HIGH);
+  // order last as MDSDaemon::ms_dispatch2 first acquires the mds_lock
+  messenger->add_dispatcher_head(this, Dispatcher::PRIORITY_LOW);
 
   // tell monc about log_client so it will know about mon session resets
   monc->set_log_client(&log_client);
