@@ -495,6 +495,10 @@ private:
     std::atomic<bool> failed = false;
     std::string dir_root;
     FHandles snapdiff_fh, remotediff_fh;
+    // If the remote side is the diff base: the newest snapshot that both sides have,
+    // and when it was taken.  See ll_open_common_snapshot()
+    FHandles::LL_Fhandle_Info::InodeInfo common_info;
+    time_t common_time = 0;
     std::atomic<int> failed_reason = 0;
     int file_sync_queue_idx = -2;
     std::unique_ptr<C_SaferCond> sync_finish_cond;
@@ -899,6 +903,9 @@ private:
                                                  const Snapshot &current,
                                                  boost::optional<Snapshot> prev,
                                                  DirRegistry *registry);
+  void ll_open_common_snapshot(const std::string &dir_root,
+                               const std::string &cur_path,
+                               const Snapshot &current, DirRegistry *registry);
 
   int do_synchronize(const std::string &dir_root, const Snapshot &current,
                      boost::optional<Snapshot> prev);
@@ -1005,6 +1012,8 @@ protected:
   int ll_remote_file_op();
   int ll_unlink_cur_file_entry();
   int ll_remote_mkdir();
+  unsigned int ll_cur_stat_mask() const;
+  int ll_stat_in_older_snapshot(struct ceph_statx &pstx);
   bool ll_may_be_replaced_file();
   int ll_propagate_deleted_entries(int &cache_size);
 };

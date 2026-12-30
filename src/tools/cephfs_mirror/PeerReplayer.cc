@@ -1782,6 +1782,7 @@ int SyncMechanism::ll_remote_file_op() {
   bool need_data_sync =
       cur_entry->create_fresh() || cur_entry->purge_remote() ||
       (cstx.stx_mtime != pstx.stx_mtime) || (cstx.stx_size != pstx.stx_size) ||
+      (cur_entry->replaced() && fh.p_mnt == replayer->m_local_mount) ||
       ll_may_be_replaced_file();
 
   dout(10) << ": dir_root=" << registry->dir_root
@@ -2411,25 +2412,48 @@ int SyncMechanism::ll_propagate_deleted_entries(int &cache_size) {
   return 0;
 }
 
-// After a failed sync, files are compared with the remote side by size and mtime, to
-// not copy them again.  But the remote file can still be the one that the previous
+unsigned int SyncMechanism::ll_cur_stat_mask() const {
+  // the ctime tells whether something has happened since the common snapshot
+  return CEPH_STATX_MODE | CEPH_STATX_UID | CEPH_STATX_GID | CEPH_STATX_SIZE |
+         CEPH_STATX_MTIME |
+         (registry->common_info.inode != nullptr ? CEPH_STATX_CTIME : 0);
+}
+
+// What does the previous snapshot have with the name of the current entry?  If there
+// is none, because the remote side is the diff base: the newest one that both sides
+// have.  Returns -ENOENT also if it is known to be the same.
+int SyncMechanism::ll_stat_in_older_snapshot(struct ceph_statx &pstx) {
+  auto older = registry->snapdiff_fh.ll_info.p_info;
+  bool changed = cur_entry->replaced();
+  if (older.inode == nullptr) {
+    older = registry->common_info;
+    // a rename changes the ctime, too
+    changed = changed ||
+              cur_entry->stx.stx_ctime.tv_sec >= registry->common_time;
+  }
+  if (older.inode == nullptr || !changed) {
+    return -ENOENT;
+  }
+  older.inode = nullptr;
+  older.path = cur_entry->epath;
+  older.gap = true;
+  return replayer->ll_open_inode(
+      replayer->m_local_mount, older, pstx,
+      CEPH_STATX_MODE | CEPH_STATX_SIZE | CEPH_STATX_MTIME,
+      replayer->m_local_perms);
+}
+
+// Files are compared with the remote side by size and mtime after a failed sync, to
+// not copy them again.  But the remote file can still be the one that an older
 // snapshot had with this name: another file, which happens to have the same size and
 // mtime, e.g. because both come from archives that set it.  The same for symlinks.
 bool SyncMechanism::ll_may_be_replaced_file() {
-  if (!cur_entry->replaced() || S_ISDIR(cur_entry->stx.stx_mode) ||
-      fh.p_mnt != replayer->m_remote_mount ||
-      registry->snapdiff_fh.ll_info.p_info.inode == nullptr) {
+  if (S_ISDIR(cur_entry->stx.stx_mode) ||
+      fh.p_mnt != replayer->m_remote_mount) {
     return false;
   }
-  auto prev = registry->snapdiff_fh.ll_info.p_info;
-  prev.inode = nullptr;
-  prev.path = cur_entry->epath;
-  prev.gap = true;
   struct ceph_statx pstx;
-  int r = replayer->ll_open_inode(
-      replayer->m_local_mount, prev, pstx,
-      CEPH_STATX_MODE | CEPH_STATX_SIZE | CEPH_STATX_MTIME,
-      replayer->m_local_perms);
+  int r = ll_stat_in_older_snapshot(pstx);
   if (r == -ENOENT || r == -ENOTDIR) {
     return false;
   }
@@ -2812,7 +2836,58 @@ int PeerReplayer::ll_pre_sync_check_and_open_registry_inodes(
           registry->remotediff_fh.ll_info.r_info.inode);
   registry->remotediff_fh.ll_info.r_info.path = "";
   registry->remotediff_fh.ll_info.r_info.gap = false;
+
+  if (registry->snapdiff_fh.ll_info.p_info.inode == nullptr) {
+    ll_open_common_snapshot(dir_root, cur_path, current, registry);
+  }
   return 0;
+}
+
+// The remote side is the diff base if nobody knows exactly what is there: after some
+// failures, or if a snapshot that was copied in part does not exist any more.  Then
+// files are compared by size and mtime.  The newest snapshot that both sides have
+// tells which of them have been replaced by others since then, see
+// SyncMechanism::ll_may_be_replaced_file().  Without it, the sync works like rsync.
+void PeerReplayer::ll_open_common_snapshot(const std::string &dir_root,
+                                           const std::string &cur_path,
+                                           const Snapshot &current,
+                                           DirRegistry *registry) {
+  std::map<uint64_t, std::string> local_snaps, remote_snaps;
+  if (build_snap_map(dir_root, &local_snaps) < 0 ||
+      build_snap_map(dir_root, &remote_snaps, true) < 0) {
+    return;
+  }
+  for (auto it = remote_snaps.rbegin(); it != remote_snaps.rend(); ++it) {
+    auto local = local_snaps.find(it->first);
+    if (local == local_snaps.end() || it->first >= current.second) {
+      continue;
+    }
+    FHandles::LL_Fhandle_Info::InodeInfo info;
+    info.parent = std::make_shared<AncestorsLink>(nullptr, m_local_root_inode);
+    info.path = snapshot_path(m_cct, cur_path, local->second);
+    info.gap = true;
+    struct ceph_statx stx;
+    char btime[64] = {0};
+    int r = ll_open_inode(m_local_mount, info, stx, 0, m_local_perms);
+    if (r == 0) {
+      r = ceph_ll_getxattr(m_local_mount, info.inode.get(), "ceph.snap.btime",
+                           btime, sizeof(btime) - 1, m_local_perms);
+    }
+    if (r < 0) {
+      derr << ": failed to open snapshot=" << local->second << " of dir_root="
+           << dir_root << ": " << cpp_strerror(r) << dendl;
+      return;
+    }
+    info.parent = std::make_shared<AncestorsLink>(info.parent, info.inode);
+    info.path = "";
+    info.gap = false;
+    registry->common_info = info;
+    // the clocks of the clients can differ
+    registry->common_time = strtoll(btime, nullptr, 10) - 3600;
+    dout(5) << ": dir_root=" << dir_root << ", newest common snapshot="
+            << local->second << ", taken at " << btime << dendl;
+    return;
+  }
 }
 
 int PeerReplayer::pre_sync_check_and_open_handles(
@@ -3216,8 +3291,7 @@ int SyncMechanism::ll_update_remote_stat(bool copied) {
 int SyncMechanism::ll_populate_cur_stat_and_cur_inode() {
   // dout(0) << ": 1--->" << cur_entry->epath << dendl;
   int r = 0;
-  int mask = CEPH_STATX_MODE | CEPH_STATX_UID | CEPH_STATX_GID |
-             CEPH_STATX_SIZE | CEPH_STATX_MTIME;
+  int mask = ll_cur_stat_mask();
   if (!replayer->turn_off_assert) {
     ceph_assert(cur_entry->fh.ll_info.c_info.parent != nullptr);
     ceph_assert(cur_entry->fh.ll_info.c_info.parent->inode != nullptr);
@@ -4046,11 +4120,9 @@ int DirBruteDiffSync::ll_go_next() {
         return r;
       }
       c_inode_raw = nullptr;
-      r = ceph_readdirplus_r(
-          replayer->m_local_mount, entry->udirp.get(), &de, &stx,
-          CEPH_STATX_MODE | CEPH_STATX_UID | CEPH_STATX_GID | CEPH_STATX_SIZE |
-              CEPH_STATX_MTIME,
-          replayer->sync_flags, &c_inode_raw);
+      r = ceph_readdirplus_r(replayer->m_local_mount, entry->udirp.get(), &de,
+                             &stx, ll_cur_stat_mask(), replayer->sync_flags,
+                             &c_inode_raw);
       if (r < 0) {
         derr << ": failed to read dir of local current snapshot's cur entry="
              << abs_path(registry->dir_root, entry->epath, fh.m_current.first,
@@ -4234,9 +4306,7 @@ int DirBruteDiffSync::ll_sync_current_entry() {
     if (r == 0) {
       r = ceph_ll_getattr(replayer->m_local_mount,
                           cur_entry->fh.ll_info.c_info.inode.get(),
-                          &cur_entry->stx,
-                          CEPH_STATX_MODE | CEPH_STATX_UID | CEPH_STATX_GID |
-                              CEPH_STATX_SIZE | CEPH_STATX_MTIME,
+                          &cur_entry->stx, ll_cur_stat_mask(),
                           AT_SYMLINK_NOFOLLOW | AT_STATX_DONT_SYNC,
                           replayer->m_local_perms);
     }
@@ -4246,6 +4316,16 @@ int DirBruteDiffSync::ll_sync_current_entry() {
                        replayer->m_cct)
            << ": " << cpp_strerror(r) << dendl;
       return r;
+    }
+  }
+
+  if (S_ISDIR(cur_entry->stx.stx_mode) && !cur_entry->replaced() &&
+      !cur_entry->epath.empty() && registry->common_info.inode != nullptr) {
+    struct ceph_statx pstx;
+    if (ll_stat_in_older_snapshot(pstx) == 0 &&
+        pstx.stx_ino != cur_entry->stx.stx_ino) {
+      // another directory, so there are other files below it
+      cur_entry->change_mask |= PeerReplayer::SyncEntry::REPLACED;
     }
   }
 
@@ -4261,9 +4341,16 @@ int DirBruteDiffSync::ll_sync_current_entry() {
     return r;
   }
 
+  if (fh.p_mnt == replayer->m_local_mount && !cur_entry->create_fresh() &&
+      !cur_entry->purge_remote() &&
+      cur_entry->pstx.stx_ino != cur_entry->stx.stx_ino) {
+    cur_entry->change_mask |= PeerReplayer::SyncEntry::REPLACED;
+  }
+
   bool need_data_sync =
       !S_ISDIR(cur_entry->stx.stx_mode) &&
       (cur_entry->create_fresh() || cur_entry->purge_remote() ||
+       (cur_entry->replaced() && fh.p_mnt == replayer->m_local_mount) ||
        (cur_entry->stx.stx_mtime != cur_entry->pstx.stx_mtime) ||
        (cur_entry->stx.stx_size != cur_entry->pstx.stx_size));
 
@@ -4895,6 +4982,7 @@ int PeerReplayer::synchronize(const std::string &dir_root,
   // nothing of the last snapshot may be left
   registry->snapdiff_fh = FHandles();
   registry->remotediff_fh = FHandles();
+  registry->common_info = FHandles::LL_Fhandle_Info::InodeInfo();
 
   int sync_r = 0, r = 0;
   sync_r = use_low_level_api ? ll_do_synchronize(dir_root, current, prev)
