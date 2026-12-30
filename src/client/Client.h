@@ -941,6 +941,9 @@ public:
 
   bool _collect_and_send_global_metrics;
   uint64_t inode_ref_openned = 0;
+  // Dirty caps and unsafe requests that were dropped with their session: changes
+  // that the application has made, and that are not in the file system.
+  uint64_t lost_changes = 0;
   uint64_t inode_ref_closed = 0;
 
 protected:

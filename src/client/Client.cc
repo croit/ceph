@@ -625,6 +625,7 @@ void Client::dump_status(Formatter *f)
     f->dump_int("osd_epoch", osd_epoch);
     f->dump_int("osd_epoch_barrier", cap_epoch_barrier);
     f->dump_bool("blocklisted", blocklisted);
+    f->dump_unsigned("lost_changes", lost_changes);
     f->dump_string("fs_name", mdsmap->get_fs_name());
   }
 }
@@ -3403,6 +3404,7 @@ void Client::kick_requests_closed(MetaSession *session)
       }
       req->item.remove_myself();
       if (req->got_unsafe) {
+	++lost_changes;
 	lderr(cct) << __func__ << " removing unsafe request " << req->get_tid() << dendl;
 	req->unsafe_item.remove_myself();
 	if (is_dir_operation(req)) {
@@ -4729,6 +4731,7 @@ void Client::remove_session_caps(MetaSession *s, int err)
     remove_cap(cap, false);
     in->cap_snaps.clear();
     if (dirty_caps) {
+      ++lost_changes;
       lderr(cct) << __func__ << " still has dirty|flushing caps on " << *in << dendl;
       if (in->flushing_caps) {
 	num_flushing_caps--;
