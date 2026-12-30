@@ -1513,15 +1513,22 @@ void Client::insert_readdir_results(MetaRequest *request, MetaSession *session,
       }
 
       update_dentry_lease(dn, &dlease, request->sent_stamp, session);
+      int64_t offset;
       if (hash_order) {
 	unsigned hash = ceph_frag_value(effective_diri->hash_dentry_name(dname));
 	if (hash != last_hash)
 	  readdir_offset = 2;
 	last_hash = hash;
-	dn->offset = dir_result_t::make_fpos(hash, readdir_offset++, true);
+	offset = dir_result_t::make_fpos(hash, readdir_offset++, true);
       } else {
-	dn->offset = dir_result_t::make_fpos(fg, readdir_offset++, false);
+	offset = dir_result_t::make_fpos(fg, readdir_offset++, false);
       }
+      // The readdir_cache is searched by the offsets of its dentries. Names with
+      // the same hash are numbered, and a snapdiff numbers them in its own way:
+      // it does not list all of them, and it lists some for both snapshots. With
+      // these numbers, a later listing from the cache would skip entries.
+      if (!snapdiff_req)
+	dn->offset = offset;
       // add to readdir cache
       if (!snapdiff_req &&
           dirp->release_count == effective_diri->dir_release_count &&
@@ -1545,8 +1552,8 @@ void Client::insert_readdir_results(MetaRequest *request, MetaSession *session,
       }
       // add to cached result list
       dirp->buffer.push_back(
-          dir_result_t::dentry(dn->offset, dname, dn->alternate_name, in, dn));
-      ldout(cct, 15) << __func__ << "  " << hex << dn->offset << dec << ": '" << dname << "' -> " << in->ino << dendl;
+          dir_result_t::dentry(offset, dname, dn->alternate_name, in, dn));
+      ldout(cct, 15) << __func__ << "  " << hex << offset << dec << ": '" << dname << "' -> " << in->ino << dendl;
     }
 
     if (numdn > 0)
