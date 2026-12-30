@@ -61,7 +61,20 @@ class GlobalDirectoryBalancer:
         with self.lock:
             return self.choose_instance_locked(instance_to_daemon, instance_to_dir_count)
 
-    def choose_instance_locked(self, instance_to_daemon, instance_to_dir_count):
+    def choose_instance_locked(self, instance_to_daemon, instance_to_dir_count, local_first=False):
+        """Pick the instance for a directory.
+
+        Normally it is the one whose daemon has the fewest directories of all
+        file systems. A directory that is shuffled (local_first) goes to the
+        instance with the fewest directories of its own file system, since that
+        is what needs_rebalance() looks at: with the other order it can come
+        back to the instance that has just released it, again and again.
+        """
+        if local_first:
+            return min(sorted(instance_to_daemon.keys()),
+                       key=lambda i: (instance_to_dir_count.get(i, 0),
+                                      self.daemon_dir_counts.get(instance_to_daemon[i], 0)),
+                       default=None)
         min_instance_id = None
         min_global_count = None
         min_local_count = None
@@ -191,6 +204,12 @@ class Policy:
                     remaining.append(left)
             return max(remaining) if remaining else 0
 
+    def is_busy(self):
+        """True if a directory is on its way to an instance."""
+        with self.lock:
+            return any(not StateTransition.is_idle(dir_state.state)
+                       for dir_state in self.dir_states.values())
+
     def rebalance(self):
         """Retry directory shuffle with the current instance set.
 
@@ -263,8 +282,9 @@ class Policy:
                     continue
                 instance_to_daemon[instance_id] = self.instance_to_daemon.get(instance_id, instance_id)
                 instance_to_dir_count[instance_id] = len(self.instance_to_dir_map[instance_id])
-            min_instance_id = self.global_dir_balancer.choose_instance_locked(instance_to_daemon,
-                                                                               instance_to_dir_count)
+            min_instance_id = self.global_dir_balancer.choose_instance_locked(
+                instance_to_daemon, instance_to_dir_count,
+                local_first=dir_state.state == State.SHUFFLING)
             if not min_instance_id:
                 log.debug(f'instance unavailable for {dir_path}')
                 return False
@@ -416,6 +436,8 @@ class Policy:
             dir_state.purging = True
             # advance the state machine with DISASSOCIATING state for removal
             if dir_state.stalled:
+                # or shuffle() schedules it a second time
+                dir_state.stalled = False
                 dir_state.state = State.UNASSOCIATED
                 dir_state.transition = StateTransition.transit(State.DISASSOCIATING, ActionType.NONE)
             r = self.set_state(dir_state, State.DISASSOCIATING)
@@ -444,8 +466,7 @@ class Policy:
         if old_daemon_id == daemon_id:
             return
         self.instance_to_daemon[instance_id] = daemon_id
-        if not old_daemon_id:
-            return
+        # init() has registered them without knowing the daemon
         if self.global_dir_balancer:
             for dir_path in self.instance_to_dir_map.get(instance_id, []):
                 self.global_dir_balancer.unregister_mapping(self.fs_name, dir_path)

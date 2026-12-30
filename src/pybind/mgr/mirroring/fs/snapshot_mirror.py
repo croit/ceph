@@ -88,8 +88,9 @@ class FSPolicy:
         Re-arm rules (avoid infinite / tight loops):
         - Balanced (max-min <= 1): clear any pending deadline.
         - Still throttled: wait throttle_remaining() so we align with mapped_time.
-        - Just scheduled SHUFFLING dirs: counts stay uneven until UNMAP; recheck
-          shortly so we can stop once transitions finish.
+        - Just scheduled SHUFFLING dirs, or some are still in flight: counts stay
+          uneven until UNMAP; recheck shortly so we can stop once transitions
+          finish.
         - Idle, unthrottled, shuffle picked nothing: do NOT spin every 1s --
           wait for the next instance add/remove.
         """
@@ -99,7 +100,7 @@ class FSPolicy:
         remaining = self.policy.throttle_remaining()
         if remaining > 0:
             self._schedule_rebalance_at(remaining)
-        elif just_shuffled:
+        elif just_shuffled or self.policy.is_busy():
             # In-flight shuffle; poll soon, then stop once needs_rebalance is false.
             self._schedule_rebalance_at(CEPHFS_IMAGE_POLICY_UPDATE_THROTTLE_INTERVAL)
         else:
@@ -135,6 +136,8 @@ class FSPolicy:
             self.instance_watcher = InstanceWatcher(self.ioctx, instances,
                                                     self.instance_listener)
             self.schedule_action(list(dir_mapping.keys()))
+            # the last manager may have had a rebalance pending
+            self._maybe_schedule_rebalance()
 
     def shutdown(self):
         with self.lock:
