@@ -1075,6 +1075,20 @@ Inode * Client::add_update_inode(InodeStat *st, utime_t from,
 {
   Inode *in;
   bool was_new = false;
+
+  if (st->vino.snapid != CEPH_NOSNAP && st->vino.snapid != CEPH_SNAPDIR &&
+      !(st->cap.flags & CEPH_CAP_FLAG_AUTH)) {
+    // Only the auth MDS of an inode knows its attributes in a snapshot.  Another
+    // one, for example when it lists a hard link, sends those of the live inode.
+    // Make sure that they do not win against the right ones, see has_attrs().
+    st->version = 0;
+    st->time_warp_seq = 0;
+    st->truncate_seq = 0;
+    st->change_attr = 0;
+    st->xattr_version = 0;
+    st->inline_version = 0;
+  }
+
   if (inode_map.count(st->vino)) {
     in = inode_map[st->vino];
     ldout(cct, 12) << __func__ << " had " << *in << " caps " << ccap_string(st->cap.caps) << dendl;
@@ -3844,6 +3858,12 @@ int Client::get_caps(Fh *fh, int need, int want, int *phave, loff_t endoff)
       }
       if (!(file_wanted & ~mds_wanted))
 	in->flags &= ~I_CAP_DROPPED;
+    }
+
+    if (waitfor_caps && in->snapid != CEPH_NOSNAP && in->dentries.empty()) {
+      // No MDS sends caps for a snapshot by itself, and without a path we cannot
+      // ask for them, see _ll_getattr().
+      return -CEPHFS_ESTALE;
     }
 
     if (waitfor_caps)
@@ -7992,8 +8012,18 @@ int Client::_readlink(const InodeRef& diri, const char* relpath, char *buf, size
 
 // inode stuff
 
-int Client::_getattr(const InodeRef& in, int mask, const UserPerm& perms, bool force)
+int Client::_getattr(const InodeRef& inref, int mask, const UserPerm& perms, bool force)
 {
+  // The caller may have given us the one of a dentry, which can go away while we
+  // wait for the reply.
+  const InodeRef in = inref;
+
+  if (!in->has_attrs() && mask != CEPH_CAP_PIN) {
+    // (with just pin, nobody wants to know more than the name and the type)
+    mask |= CEPH_STAT_CAP_INODE_ALL;
+    force = true;
+  }
+
   bool yes = in->caps_issued_mask(mask, true);
 
   ldout(cct, 10) << __func__ << " mask " << ccap_string(mask) << " issued=" << yes << dendl;
@@ -8018,6 +8048,16 @@ int Client::_getattr(const InodeRef& in, int mask, const UserPerm& perms, bool f
   }
   ldout(cct, 10) << __func__ << " result=" << res << dendl;
   return res;
+}
+
+int Client::_get_snap_attrs(const InodeRef& in, const UserPerm& perms)
+{
+  if (in->has_attrs())
+    return 0;
+  InodeRef ref = in;
+  int r = _getattr(ref, 0, perms);
+  // Without a path the MDS cannot be asked about a snapshot, see _ll_getattr().
+  return r == 0 && !ref->has_attrs() ? -CEPHFS_ESTALE : r;
 }
 
 int Client::_getvxattr(
@@ -9705,6 +9745,10 @@ int Client::_readdir_r_cb(int op,
 	r = _getattr(entry.inode, mask, dirp->perms);
 	if (r < 0)
 	  return r;
+      } else if (caps != CEPH_CAP_PIN) {
+	r = _get_snap_attrs(entry.inode, dirp->perms);
+	if (r < 0)
+	  return r;
       }
 
       fill_statx(entry.inode, caps, &stx);
@@ -10786,11 +10830,14 @@ int64_t Client::_read(Fh *f, int64_t offset, uint64_t size, bufferlist *bl)
 
   if (in->inline_version == 0) {
     auto r = _getattr(in, CEPH_STAT_CAP_INLINE_DATA, f->actor_perms, true);
+    if (r == 0 && in->inline_version == 0) {
+      // an inode in a snapshot that we cannot ask for, see _ll_getattr()
+      r = -CEPHFS_ESTALE;
+    }
     if (r < 0) {
       rc = r;
       goto done;
     }
-    ceph_assert(in->inline_version > 0);
   }
 
 retry:
@@ -11577,7 +11624,7 @@ int Client::fstatx(int fd, struct ceph_statx *stx, const UserPerm& perms,
   unsigned mask = statx_to_mask(flags, want);
 
   int r = 0;
-  if (mask) {
+  if (mask || !f->inode->has_attrs()) {
     r = _getattr(f->inode, mask, perms);
     if (r < 0) {
       ldout(cct, 3) << "fstatx exit on error!" << dendl;
@@ -12523,7 +12570,10 @@ int Client::ll_lookup(Inode *parent, const char *name, struct stat *attr,
 
   InodeRef in;
   r = path_walk(parent, filepath(name), &in, perms, {.followsym = false, .mask = CEPH_STAT_CAP_INODE_ALL});
+  if (r == 0)
+    r = _get_snap_attrs(in, perms);
   if (r < 0) {
+    in.reset();
     attr->st_ino = 0;
     goto out;
   }
@@ -12621,7 +12671,10 @@ int Client::ll_lookupx(Inode *parent, const char *name, Inode **out,
   unsigned mask = statx_to_mask(flags, want);
   InodeRef in;
   r = path_walk(parent, filepath(name), &in, perms, {.followsym = false, .mask = mask});
+  if (r == 0)
+    r = _get_snap_attrs(in, perms);
   if (r < 0) {
+    in.reset();
     stx->stx_ino = 0;
     stx->stx_mask = 0;
   } else {
@@ -12652,7 +12705,10 @@ int Client::ll_walk(const char* name, Inode **out, struct ceph_statx *stx,
   tout(cct) << name << std::endl;
 
   std::scoped_lock lock(client_lock);
-  if (int rc = path_walk(cwd, filepath(name), &in, perms, {.followsym = !(flags & AT_SYMLINK_NOFOLLOW), .mask = mask}); rc < 0) {
+  int rc = path_walk(cwd, filepath(name), &in, perms, {.followsym = !(flags & AT_SYMLINK_NOFOLLOW), .mask = mask});
+  if (rc == 0)
+    rc = _get_snap_attrs(in, perms);
+  if (rc < 0) {
     /* zero out mask, just in case... */
     stx->stx_mask = 0;
     stx->stx_ino = 0;
@@ -12828,10 +12884,14 @@ int Client::_ll_getattr(Inode *in, int caps, const UserPerm& perms)
   tout(cct) << __func__ << std::endl;
   tout(cct) << vino.ino.val << std::endl;
 
-  if (vino.snapid < CEPH_NOSNAP)
-    return 0;
-  else
-    return _getattr(in, caps, perms);
+  // For a snapshot, we need a path to ask.  There is none if somebody has looked
+  // it up by its number.
+  if (vino.snapid < CEPH_NOSNAP && in->dentries.empty())
+    return in->has_attrs() ? 0 : -CEPHFS_ESTALE;
+
+  // If we lack caps, what we have of a snapshot may not be the last word either,
+  // for example because a client had not flushed yet when we got it.
+  return _getattr(in, caps, perms);
 }
 
 int Client::ll_getattr(Inode *in, struct stat *attr, const UserPerm& perms)
@@ -12862,7 +12922,7 @@ int Client::ll_getattrx(Inode *in, struct ceph_statx *stx, unsigned int want,
   int res = 0;
   unsigned mask = statx_to_mask(flags, want);
 
-  if (mask && !in->caps_issued_mask(mask, true))
+  if ((mask && !in->caps_issued_mask(mask, true)) || !in->has_attrs())
     res = _ll_getattr(in, mask, perms);
 
   if (res == 0)

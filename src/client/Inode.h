@@ -213,6 +213,11 @@ struct Inode : RefCountedObject {
   int shared_gen = 0;
   int cache_gen = 0;
   int snap_caps = 0;
+  // Do we know the attributes of this inode?  In a snapshot, only its auth MDS
+  // does.  As long as only others have told us about it, the version is 0.
+  bool has_attrs() const {
+    return snapid == CEPH_NOSNAP || snapid == CEPH_SNAPDIR || version > 0;
+  }
   int snap_cap_refs = 0;
   xlist<Inode*>::item delay_cap_item, dirty_cap_item, flushing_cap_item;
 

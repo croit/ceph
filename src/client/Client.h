@@ -1438,6 +1438,8 @@ private:
   int _ll_setattrx(Inode *in, struct ceph_statx *stx, int mask,
 		   const UserPerm& perms, InodeRef *inp = 0);
   int _getattr(const InodeRef& in, int mask, const UserPerm& perms, bool force=false);
+  // ask for the attributes of an inode in a snapshot if we do not know them
+  int _get_snap_attrs(const InodeRef& in, const UserPerm& perms);
   int _readlink(const InodeRef& diri, const char* relpath, char *buf, size_t size, const UserPerm& perms);
   int _getxattr(Inode *in, const char *name, void *value, size_t len,
 		const UserPerm& perms);
