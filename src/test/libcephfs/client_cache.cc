@@ -23,6 +23,8 @@
 #include <dirent.h>
 
 using namespace std;
+// snapdiff.cc has another class with this name
+namespace {
 class TestMount {
 public:
   ceph_mount_info* cmount = nullptr;
@@ -227,6 +229,7 @@ public:
   }
 
 };
+} // anonymous namespace
 
 void prepareTrimCacheTest(TestMount& tm, size_t max_bulk)
 {

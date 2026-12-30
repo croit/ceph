@@ -1728,6 +1728,17 @@ public:
   void chmod(const char* relpath, mode_t mode) {
     ceph_assert(0 == ceph_fchmod(cmount, fds[relpath], mode));
   }
+  // Somebody else takes a snapshot, and the writer looks at it, so that it knows it.
+  // Without that, its next changes can still belong to the snapshot.
+  int mksnap(const char* name) {
+    int r = test.mksnap(name);
+    if (r == 0) {
+      struct ceph_statx stx;
+      auto path = test.make_file_path(test.make_snap_path(name).c_str());
+      r = ceph_statx(cmount, path.c_str(), &stx, 0, 0);
+    }
+    return r;
+  }
 };
 
 static vector<string> get_snap_diff(TestMount& test, const char* snap1,
@@ -1757,25 +1768,25 @@ TEST(LibCephFS, SnapDiffUnflushedChanges)
     writer.write(f, "0123456789");
     writer.sync(f);
   }
-  ASSERT_EQ(0, test.mksnap("snap1"));
+  ASSERT_EQ(0, writer.mksnap("snap1"));
 
   // same size: the size alone must not be what gives it away
   writer.write("changed", "9876543210");
   writer.write("changed_twice", "9876543210");
   writer.chmod("mode", 0600);
   writer.write("new", "0123456789abcdef");
-  ASSERT_EQ(0, test.mksnap("snap2"));
+  ASSERT_EQ(0, writer.mksnap("snap2"));
   auto diff = get_snap_diff(test, "snap1", "snap2");
   ASSERT_EQ((vector<string>{"changed", "changed_twice", "mode", "new"}), diff);
 
   writer.write("changed_twice", "0123456789abcdef01234567890");
-  ASSERT_EQ(0, test.mksnap("snap3"));
+  ASSERT_EQ(0, writer.mksnap("snap3"));
   diff = get_snap_diff(test, "snap2", "snap3");
   ASSERT_EQ((vector<string>{"changed_twice"}), diff);
 
   // a listing alone, by a client that does not ask again
   writer.write("new2", "0123456789abcdef0123");
-  ASSERT_EQ(0, test.mksnap("snap4"));
+  ASSERT_EQ(0, writer.mksnap("snap4"));
   std::map<string, uint64_t> sizes;
   struct ceph_mount_info *cmount = test.get_cmount();
   struct ceph_dir_result *dirp;
@@ -1811,13 +1822,13 @@ TEST(LibCephFS, SnapDiffOpenForWriting)
     writer.write(name.c_str(), "0123456789");
     writer.sync(name.c_str());
   }
-  ASSERT_EQ(0, test.mksnap("snap1"));
-  ASSERT_EQ(0, test.mksnap("snap2"));
+  ASSERT_EQ(0, writer.mksnap("snap1"));
+  ASSERT_EQ(0, writer.mksnap("snap2"));
   auto start = time(nullptr);
   ASSERT_EQ(vector<string>{}, get_snap_diff(test, "snap1", "snap2"));
   writer.write("f7", "9876543210");
   writer.write("f33", "9876543210");
-  ASSERT_EQ(0, test.mksnap("snap3"));
+  ASSERT_EQ(0, writer.mksnap("snap3"));
   ASSERT_EQ((vector<string>{"f33", "f7"}), get_snap_diff(test, "snap2", "snap3"));
   ASSERT_LT(time(nullptr) - start, 20);
 
@@ -1889,6 +1900,113 @@ TEST(LibCephFS, SnapDiffAttributes)
   ASSERT_EQ(0, test.mksnap("snap2"));
   ASSERT_EQ((vector<string>{"chmod", "chown", "size", "time"}),
 	    get_snap_diff(test, "snap1", "snap2"));
+
+  for (auto s : {"snap1", "snap2"}) {
+    ASSERT_EQ(0, test.rmsnap(s));
+  }
+}
+
+/*
+ * The MDS can split a directory while a client reads the difference.  The client
+ * must notice that, and not ask for the same part again and again.
+ */
+TEST(LibCephFS, SnapDiffSplitDirectory)
+{
+  TestMount test("snapdiff_split");
+  struct ceph_mount_info *cmount = test.get_cmount();
+  const int files = 400;
+  ASSERT_EQ(0, test.mkdir("dir"));
+  ASSERT_LE(0, test.write_full("dir/first", "0123456789"));
+  ASSERT_EQ(0, test.mksnap("snap1"));
+  for (int i = 0; i < files; i++) {
+    ASSERT_LE(0, test.write_full(("dir/f" + stringify(i)).c_str(), "x"));
+  }
+  ASSERT_EQ(0, test.mksnap("snap2"));
+
+  auto split = [&](const char *frag, int bits) {
+    string cmd = "{\"prefix\": \"dirfrag split\", \"path\": \"" +
+      test.make_file_path("dir") + "\", \"frag\": \"" + frag +
+      "\", \"bits\": " + stringify(bits) + "}";
+    const char *cmds[] = {cmd.c_str()};
+    char *outbuf = nullptr, *outs = nullptr;
+    size_t outbuflen = 0, outslen = 0;
+    int r = ceph_mds_command(cmount, "0", cmds, 1, nullptr, 0,
+			     &outbuf, &outbuflen, &outs, &outslen);
+    ceph_buffer_free(outbuf);
+    ceph_buffer_free(outs);
+    sleep(3);
+    return r;
+  };
+  // the client learns that there are two halves
+  ASSERT_EQ(0, split("0/0", 1));
+  struct ceph_snapdiff_info info;
+  struct ceph_snapdiff_entry_t entry;
+  ASSERT_EQ(0, ceph_open_snapdiff(cmount, test.make_file_path("").c_str(), "dir",
+				  test.make_snap_name("snap1").c_str(),
+				  test.make_snap_name("snap2").c_str(), &info));
+  std::set<string> names;
+  int r, calls = 0;
+  alarm(120); // if it goes on for ever, that is inside of the call
+  while ((r = ceph_readdir_snapdiff(&info, &entry)) > 0) {
+    if (entry.dir_entry.d_name[0] != '.')
+      names.insert(entry.dir_entry.d_name);
+    if (++calls == 10) {
+      // it still reads the first one
+      ASSERT_EQ(0, split("800000/1", 2));
+    }
+  }
+  alarm(0);
+  ASSERT_EQ(0, r);
+  ASSERT_EQ(files, (int)names.size());
+  ASSERT_EQ(0, ceph_close_snapdiff(&info));
+
+  for (auto s : {"snap1", "snap2"}) {
+    ASSERT_EQ(0, test.rmsnap(s));
+  }
+}
+
+/*
+ * Names with the same hash are numbered to give them a position in the listing.  A
+ * snapdiff does not list all of them, or lists some of them twice.  It must not
+ * change the positions of a listing that the client has in its cache: names would be
+ * missing in the next one.
+ */
+TEST(LibCephFS, SnapDiffNamesWithSameHash)
+{
+  TestMount test("snapdiff_same_hash");
+  // the names in a line have the same hash
+  const vector<vector<string>> names = {
+    {"file8258", "file58651", "file121429"},
+    {"file34651", "file67936", "file133082"},
+    {"file103137", "file178483", "file180570"}};
+  vector<string> all;
+  ASSERT_EQ(0, test.mkdir("dir"));
+  for (auto& same_hash : names) {
+    for (auto& name : same_hash) {
+      ASSERT_LE(0, test.write_full(("dir/" + name).c_str(), "old"));
+      all.push_back(name);
+    }
+  }
+  ASSERT_EQ(0, test.mksnap("snap1"));
+  for (size_t i = 0; i < names.size(); i++) {
+    ASSERT_LE(0, test.write_full(("dir/" + names[i][i]).c_str(), "newer"));
+  }
+  ASSERT_EQ(0, test.mksnap("snap2"));
+
+  uint64_t snapid2;
+  ASSERT_EQ(0, test.get_snapid("snap2", &snapid2));
+  vector<pair<string, uint64_t>> changed;
+  for (size_t i = 0; i < names.size(); i++) {
+    changed.emplace_back(names[i][i], snapid2);
+  }
+  auto dir1 = test.make_snap_path("snap1", "dir");
+  auto dir2 = test.make_snap_path("snap2", "dir");
+  for (int i = 0; i < 2; i++) {
+    ASSERT_EQ(0, test.readdir_and_compare(dir1.c_str(), all));
+    ASSERT_EQ(0, test.readdir_and_compare(dir2.c_str(), all));
+    ASSERT_EQ(0, test.readdir_snapdiff_and_compare("dir", "snap1", "snap2",
+						   changed));
+  }
 
   for (auto s : {"snap1", "snap2"}) {
     ASSERT_EQ(0, test.rmsnap(s));

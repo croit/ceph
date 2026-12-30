@@ -3814,6 +3814,251 @@ TEST(LibCephFS, SnapDirLookup) {
   ceph_shutdown(cmount);
 }
 
+static void readdir_all(struct ceph_mount_info *cmount, const char *path) {
+  struct ceph_dir_result *cdr = nullptr;
+  ASSERT_EQ(0, ceph_opendir(cmount, path, &cdr));
+  while (ceph_readdir(cmount, cdr)) {
+    continue;
+  }
+  ASSERT_EQ(0, ceph_closedir(cmount, cdr));
+}
+
+/*
+ * A directory only keeps the dentry that it was linked to last.  A snapshot of a
+ * directory below can be reached in two ways, and going one way must not make the
+ * name disappear on the other one.
+ */
+TEST(LibCephFS, SnapDirLookupByTwoWays) {
+  struct ceph_mount_info *cmount;
+  ASSERT_EQ(ceph_create(&cmount, NULL), 0);
+  ASSERT_EQ(ceph_conf_read_file(cmount, NULL), 0);
+  ASSERT_EQ(0, ceph_conf_parse_env(cmount, NULL));
+  ASSERT_EQ(0, ceph_mount(cmount, NULL));
+
+  std::string top = "/snapdir_two_ways_" + std::to_string(getpid());
+  ASSERT_EQ(0, ceph_mkdirs(cmount, (top + "/sub").c_str(), 0777));
+  int fd = ceph_open(cmount, (top + "/sub/file").c_str(), O_CREAT|O_WRONLY, 0644);
+  ASSERT_LE(0, fd);
+  ASSERT_EQ(0, ceph_close(cmount, fd));
+  ASSERT_EQ(0, ceph_mksnap(cmount, top.c_str(), "snap", 0777, nullptr, 0));
+
+  struct ceph_statx stx;
+  ASSERT_EQ(0, ceph_statx(cmount, top.c_str(), &stx, CEPH_STATX_INO, 0));
+  std::string above = top + "/.snap/snap/sub";
+  std::string below = top + "/sub/.snap/_snap_" + std::to_string(stx.stx_ino);
+  for (int i = 0; i < 3; i++) {
+    // now the client can tell what is not there
+    readdir_all(cmount, (top + "/.snap/snap").c_str());
+    for (auto& path : {above, below, above + "/file", below + "/file", above}) {
+      ASSERT_EQ(0, ceph_statx(cmount, path.c_str(), &stx, CEPH_STATX_INO, 0)) << path;
+    }
+  }
+
+  ASSERT_EQ(0, ceph_rmsnap(cmount, top.c_str(), "snap"));
+  ASSERT_EQ(0, ceph_unlink(cmount, (top + "/sub/file").c_str()));
+  ASSERT_EQ(0, ceph_rmdir(cmount, (top + "/sub").c_str()));
+  ASSERT_EQ(0, ceph_rmdir(cmount, top.c_str()));
+  ceph_shutdown(cmount);
+}
+
+/*
+ * A file that is replaced by a rename can have other names, and they stay.
+ */
+TEST(LibCephFS, RenameOverHardLink) {
+  struct ceph_mount_info *cmount;
+  ASSERT_EQ(ceph_create(&cmount, NULL), 0);
+  ASSERT_EQ(ceph_conf_read_file(cmount, NULL), 0);
+  ASSERT_EQ(0, ceph_conf_parse_env(cmount, NULL));
+  ASSERT_EQ(0, ceph_mount(cmount, NULL));
+
+  std::string top = "/rename_over_link_" + std::to_string(getpid());
+  ASSERT_EQ(0, ceph_mkdirs(cmount, (top + "/other").c_str(), 0777));
+  std::string file = top + "/file", link = top + "/other/link", other = top + "/new";
+  for (auto& path : {file, other}) {
+    int fd = ceph_open(cmount, path.c_str(), O_CREAT|O_WRONLY, 0644);
+    ASSERT_LE(0, fd);
+    ASSERT_EQ(0, ceph_close(cmount, fd));
+  }
+  ASSERT_EQ(0, ceph_link(cmount, file.c_str(), link.c_str()));
+  // the client knows both directories, and can tell what is not there
+  readdir_all(cmount, top.c_str());
+  readdir_all(cmount, (top + "/other").c_str());
+
+  struct ceph_statx stx;
+  ASSERT_EQ(0, ceph_statx(cmount, link.c_str(), &stx, CEPH_STATX_NLINK, 0));
+  ASSERT_EQ(2u, stx.stx_nlink);
+  ASSERT_EQ(0, ceph_rename(cmount, other.c_str(), file.c_str()));
+  // the client forgets the old file when the rename is on disk
+  ASSERT_EQ(0, ceph_sync_fs(cmount));
+  ASSERT_EQ(0, ceph_statx(cmount, link.c_str(), &stx, CEPH_STATX_NLINK, 0));
+  ASSERT_EQ(1u, stx.stx_nlink);
+
+  ASSERT_EQ(0, ceph_unlink(cmount, link.c_str()));
+  ASSERT_EQ(0, ceph_unlink(cmount, file.c_str()));
+  ASSERT_EQ(0, ceph_rmdir(cmount, (top + "/other").c_str()));
+  ASSERT_EQ(0, ceph_rmdir(cmount, top.c_str()));
+  ceph_shutdown(cmount);
+}
+
+/*
+ * truncate() and ftruncate() do not come with a time.
+ */
+TEST(LibCephFS, TruncateSetsMtime) {
+  struct ceph_mount_info *cmount;
+  ASSERT_EQ(ceph_create(&cmount, NULL), 0);
+  ASSERT_EQ(ceph_conf_read_file(cmount, NULL), 0);
+  ASSERT_EQ(0, ceph_conf_parse_env(cmount, NULL));
+  ASSERT_EQ(0, ceph_mount(cmount, NULL));
+
+  std::string file = "/truncate_mtime_" + std::to_string(getpid());
+  int fd = ceph_open(cmount, file.c_str(), O_CREAT|O_RDWR, 0644);
+  ASSERT_LE(0, fd);
+  ASSERT_EQ(4, ceph_write(cmount, fd, "data", 4, 0));
+  struct ceph_statx stx;
+  for (int size : {100, 10000, 50, 200}) {
+    ASSERT_EQ(0, ceph_ftruncate(cmount, fd, size));
+    ASSERT_EQ(0, ceph_fstatx(cmount, fd, &stx,
+			     CEPH_STATX_SIZE | CEPH_STATX_MTIME | CEPH_STATX_CTIME, 0));
+    ASSERT_EQ((uint64_t)size, stx.stx_size);
+    ASSERT_NEAR(time(nullptr), stx.stx_mtime.tv_sec, 5) << size;
+    ASSERT_NEAR(time(nullptr), stx.stx_ctime.tv_sec, 5) << size;
+  }
+  ASSERT_EQ(0, ceph_close(cmount, fd));
+  ASSERT_EQ(0, ceph_unlink(cmount, file.c_str()));
+  ceph_shutdown(cmount);
+}
+
+/*
+ * The client can have written back the attributes of a file, and still have data
+ * in its cache.  Both belong to the snapshot that is taken now, and what is
+ * written later does not.
+ */
+TEST(LibCephFS, SnapWithDataInCache) {
+  struct ceph_mount_info *cmount;
+  ASSERT_EQ(ceph_create(&cmount, NULL), 0);
+  ASSERT_EQ(ceph_conf_read_file(cmount, NULL), 0);
+  ASSERT_EQ(0, ceph_conf_parse_env(cmount, NULL));
+  ASSERT_EQ(0, ceph_mount(cmount, NULL));
+
+  std::string top = "/snap_data_in_cache_" + std::to_string(getpid());
+  ASSERT_EQ(0, ceph_mkdir(cmount, top.c_str(), 0777));
+  std::string file = top + "/file", link = top + "/link";
+  std::string old(1000, '0'), before(100, 'A'), after(100, 'B');
+  int fd = ceph_open(cmount, file.c_str(), O_CREAT|O_RDWR, 0644);
+  ASSERT_LE(0, fd);
+  ASSERT_EQ(1000, ceph_write(cmount, fd, old.c_str(), 1000, 0));
+  ASSERT_EQ(0, ceph_fsync(cmount, fd, 0));
+  ASSERT_EQ(100, ceph_write(cmount, fd, before.c_str(), 100, 0));
+  // this makes the client write back its caps, but not the data
+  ASSERT_EQ(0, ceph_link(cmount, file.c_str(), link.c_str()));
+  ASSERT_EQ(0, ceph_unlink(cmount, link.c_str()));
+
+  ASSERT_EQ(0, ceph_mksnap(cmount, top.c_str(), "snap", 0777, nullptr, 0));
+  ASSERT_EQ(100, ceph_write(cmount, fd, after.c_str(), 100, 50));
+  ASSERT_EQ(0, ceph_fsync(cmount, fd, 0));
+  ASSERT_EQ(0, ceph_close(cmount, fd));
+
+  auto read = [](struct ceph_mount_info *cmount, const std::string& path) {
+    char buf[2000];
+    int fd = ceph_open(cmount, path.c_str(), O_RDONLY, 0);
+    ceph_assert(fd >= 0);
+    int r = ceph_read(cmount, fd, buf, sizeof(buf), 0);
+    ceph_assert(r >= 0);
+    ceph_close(cmount, fd);
+    return std::string(buf, r);
+  };
+  // what is really there, not what this client thinks
+  struct ceph_mount_info *cmount2;
+  ASSERT_EQ(ceph_create(&cmount2, NULL), 0);
+  ASSERT_EQ(ceph_conf_read_file(cmount2, NULL), 0);
+  ASSERT_EQ(0, ceph_conf_parse_env(cmount2, NULL));
+  ASSERT_EQ(0, ceph_mount(cmount2, NULL));
+  ASSERT_EQ(before + old.substr(100), read(cmount2, top + "/.snap/snap/file"));
+  ASSERT_EQ(before.substr(0, 50) + after + old.substr(150), read(cmount2, file));
+  ceph_shutdown(cmount2);
+
+  ASSERT_EQ(0, ceph_rmsnap(cmount, top.c_str(), "snap"));
+  ASSERT_EQ(0, ceph_unlink(cmount, file.c_str()));
+  ASSERT_EQ(0, ceph_rmdir(cmount, top.c_str()));
+  ceph_shutdown(cmount);
+}
+
+/*
+ * A file with hard links has the snapshots of all directories, and only those of its
+ * own directory when the links are gone.  So the client goes back to an older list
+ * of snapshots, while it still has changes for one of the newer ones.  That happens
+ * if others take snapshots elsewhere at the same time.
+ */
+TEST(LibCephFS, SnapAfterHardLinkIsGone) {
+  auto run = [](const std::string& top) {
+    struct ceph_mount_info *writer, *other;
+    for (auto cmount : {&writer, &other}) {
+      ASSERT_EQ(0, ceph_create(cmount, NULL));
+      ASSERT_EQ(0, ceph_conf_read_file(*cmount, NULL));
+      ASSERT_EQ(0, ceph_conf_parse_env(*cmount, NULL));
+      ASSERT_EQ(0, ceph_mount(*cmount, NULL));
+    }
+    auto read = [&](const std::string& path) {
+      char buf[100];
+      int fd = ceph_open(other, path.c_str(), O_RDONLY, 0);
+      ceph_assert(fd >= 0);
+      int r = ceph_read(other, fd, buf, sizeof(buf), 0);
+      ceph_assert(r >= 0);
+      ceph_close(other, fd);
+      return std::string(buf, r);
+    };
+    auto mksnap = [&](const std::string& dir, const std::string& snap) {
+      int r = ceph_mksnap(other, dir.c_str(), snap.c_str(), 0777, nullptr, 0);
+      if (r == 0) {
+	// the writer looks at the snapshot, so that it knows it
+	struct ceph_statx stx;
+	r = ceph_statx(writer, (dir + "/.snap/" + snap).c_str(), &stx, 0, 0);
+      }
+      return r;
+    };
+    std::string sub = top + "/sub";
+    ASSERT_EQ(0, ceph_mkdir(other, top.c_str(), 0777));
+    ASSERT_EQ(0, ceph_mkdir(other, sub.c_str(), 0777));
+    ASSERT_EQ(0, mksnap(top, "first"));
+
+    for (int i = 0; i < 100; i++) {
+      std::string snap = "snap" + std::to_string(i);
+      std::string file = top + "/file", link = sub + "/link";
+      int fd = ceph_open(writer, file.c_str(), O_CREAT|O_RDWR, 0644);
+      ASSERT_LE(0, fd);
+      ASSERT_EQ(6, ceph_write(writer, fd, "oldest", 6, 0));
+      ASSERT_EQ(0, ceph_fsync(writer, fd, 0));
+      ASSERT_EQ(0, ceph_link(other, file.c_str(), link.c_str()));
+      ASSERT_EQ(0, mksnap(sub, snap));
+      ASSERT_EQ(0, ceph_unlink(other, link.c_str()));
+      ASSERT_EQ(6, ceph_write(writer, fd, "before", 6, 0));
+      ASSERT_EQ(0, mksnap(top, snap));
+      ASSERT_EQ(6, ceph_write(writer, fd, "after!", 6, 0));
+      ASSERT_EQ(0, ceph_fsync(writer, fd, 0));
+      ASSERT_EQ(0, ceph_close(writer, fd));
+      ASSERT_EQ("before", read(top + "/.snap/" + snap + "/file"));
+      ASSERT_EQ("after!", read(file));
+      ASSERT_EQ(0, ceph_unlink(other, file.c_str()));
+      for (auto& dir : {top, sub}) {
+	ASSERT_EQ(0, ceph_rmsnap(other, dir.c_str(), snap.c_str()));
+      }
+    }
+    ASSERT_EQ(0, ceph_rmsnap(other, top.c_str(), "first"));
+    ASSERT_EQ(0, ceph_rmdir(other, sub.c_str()));
+    ASSERT_EQ(0, ceph_rmdir(other, top.c_str()));
+    ceph_shutdown(writer);
+    ceph_shutdown(other);
+  };
+  std::vector<std::thread> threads;
+  for (int i = 0; i < 6; i++) {
+    threads.emplace_back(run, "/snap_after_link_" + std::to_string(getpid()) + "_" +
+			 std::to_string(i));
+  }
+  for (auto& t : threads) {
+    t.join();
+  }
+}
+
 TEST(LibCephFS, SnapdirAttrsOnSnapCreate) {
   struct ceph_mount_info *cmount;
   ASSERT_EQ(ceph_create(&cmount, NULL), 0);
