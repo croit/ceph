@@ -6,6 +6,7 @@ import random
 import time
 
 from io import StringIO
+from textwrap import dedent
 from collections import deque
 
 from tasks.cephfs.cephfs_test_case import CephFSTestCase
@@ -1200,6 +1201,71 @@ class TestMirroring(CephFSTestCase):
         res = self.mirror_daemon_command(f'counter dump for fs: {self.primary_fs_name}', 'counter', 'dump')
         vfourth = res[TestMirroring.PERF_COUNTER_KEY_NAME_CEPHFS_MIRROR_PEER][0]
         self.assertGreater(vfourth["counters"]["snaps_synced"], vthird["counters"]["snaps_synced"])
+
+        self.disable_mirroring(self.primary_fs_name, self.primary_fs_id)
+
+    def test_cephfs_mirror_deleted_directory_trees(self):
+        """ Test that directory trees which are deleted, or replaced, are right on the
+        remote side, no matter how many threads delete the entries there.
+        """
+        log.debug('reconfigure client auth caps')
+        self.get_ceph_cmd_result(
+            'auth', 'caps', "client.{0}".format(self.mount_b.client_id),
+                'mds', 'allow rw',
+                'mon', 'allow r',
+                'osd', 'allow rw pool={0}, allow rw pool={1}'.format(
+                    self.backup_fs.get_data_pool_name(),
+                    self.backup_fs.get_data_pool_name()))
+        log.debug(f'mounting filesystem {self.secondary_fs_name}')
+        self.mount_b.umount_wait()
+        self.mount_b.mount_wait(cephfs_name=self.secondary_fs_name)
+
+        def create_trees(names, text):
+            self.mount_a.run_python(dedent(f"""
+                import os
+                for tree in {names!r}:
+                    for i in range(60):
+                        d = "{self.mount_a.hostfs_mntpt}/d0/%s/%d/%d" % (tree, i % 4, i)
+                        os.makedirs(d)
+                        for j in range(5):
+                            with open("%s/file%d" % (d, j), "w") as f:
+                                f.write("%s %s %d %d" % ("{text}", tree, i, j))
+                        os.symlink("file0", d + "/link")
+                """))
+
+        def names_and_types(mount, snap_name):
+            return sorted(mount.run_shell(
+                ['find', f'd0/.snap/{snap_name}', '-printf', '%P %y %l\n']).stdout.getvalue().splitlines())
+
+        def verify(snap_name):
+            self.verify_snapshot('d0', snap_name)
+            self.assertEqual(names_and_types(self.mount_a, snap_name),
+                             names_and_types(self.mount_b, snap_name))
+
+        self.enable_mirroring(self.primary_fs_name, self.primary_fs_id)
+        self.peer_add(self.primary_fs_name, self.primary_fs_id, "client.mirror_remote@ceph", self.secondary_fs_name)
+        self.mount_a.run_shell(["mkdir", "d0"])
+        self.add_directory(self.primary_fs_name, self.primary_fs_id, '/d0')
+
+        synced = 0
+        for threads in ('1', '64'):
+            self.config_set('client.mirror', 'cephfs_mirror_remote_delete_threads', threads)
+            for snap_name in (f'full_{threads}', f'less_{threads}'):
+                if snap_name.startswith('full'):
+                    self.mount_a.run_shell_payload("rm -rf d0/*")
+                    create_trees(['deleted', 'file_now', 'again', 'stays'], 'old')
+                    self.mount_a.run_shell_payload("echo x > d0/tree_now")
+                else:
+                    # gone, another type, and the same names with something else in them
+                    self.mount_a.run_shell_payload(
+                        "rm -rf d0/deleted d0/file_now d0/again d0/tree_now && echo y > d0/file_now")
+                    create_trees(['again', 'tree_now'], 'new')
+                self.mount_a.run_shell(["mkdir", f"d0/.snap/{snap_name}"])
+                time.sleep(30)
+                synced += 1
+                self.check_peer_status(self.primary_fs_name, self.primary_fs_id,
+                                       "client.mirror_remote@ceph", '/d0', snap_name, synced)
+                verify(snap_name)
 
         self.disable_mirroring(self.primary_fs_name, self.primary_fs_id)
 

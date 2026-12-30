@@ -2158,3 +2158,52 @@ class TestSnapshotOfFilesOnTwoRanks(CephFSTestCase):
             print(json.dumps(wrong))
             """))
         self.assertEqual(wrong, [])
+
+
+class TestSnapshotReads(CephFSTestCase):
+    """
+    What it costs to read the files of a snapshot.
+    """
+    MDSS_REQUIRED = 1
+    CLIENTS_REQUIRED = 2
+
+    FILES = 200
+
+    def _open_requests(self):
+        perf = self.fs.rank_asok(['perf', 'dump', 'mds_server'])
+        return perf['mds_server']['req_open_latency']['avgcount']
+
+    def _python(self, mount, script):
+        return mount.run_python(dedent(script).format(
+            path=mount.hostfs_mntpt, files=self.FILES))
+
+    def test_open_without_request(self):
+        """
+        That a client does not ask the MDS each time when it opens a file in a snapshot.
+        """
+        self.fs.set_allow_new_snaps(True)
+        self._python(self.mount_a, """
+            import os
+            os.makedirs("{path}/top/dir")
+            for i in range({files}):
+                with open("{path}/top/dir/file%d" % i, "w") as f:
+                    f.write("data %d" % i)
+            os.sync()
+            os.mkdir("{path}/top/.snap/s")
+            """)
+        # nobody has a file open for writing
+        self.mount_a.umount_wait()
+
+        before = self._open_requests()
+        wrong = json.loads(self._python(self.mount_b, """
+            import json, os
+            wrong = []
+            d = "{path}/top/.snap/s/dir"
+            for i in range({files}):
+                with open("%s/file%d" % (d, i)) as f:
+                    if f.read() != "data %d" % i:
+                        wrong.append(i)
+            print(json.dumps(wrong))
+            """))
+        self.assertEqual(wrong, [])
+        self.assertLess(self._open_requests() - before, self.FILES // 10)

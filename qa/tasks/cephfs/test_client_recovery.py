@@ -424,6 +424,54 @@ class TestClientRecovery(CephFSTestCase):
         # Bring the client back
         self.mount_a.mount_wait()
 
+    def test_mtime_after_eviction(self):
+        """
+        That a time which was set with utimes() stays when a client dies that could still
+        write to the file, so that the MDS has to look for the size of the file.
+        """
+        path = self.mount_a.hostfs_mntpt
+        writer = self.mount_a._run_python(dedent(f"""
+            import os, time
+            f = open("{path}/file", "w")
+            f.write("x" * 1000)
+            f.flush()
+            os.fsync(f.fileno())
+            os.utime("{path}/file", (1000, 1000))
+            os.fsync(f.fileno())
+            os.mkdir("{path}/ready")
+            time.sleep(3600)
+            """))
+        self.mount_b.wait_for_visible("ready")
+
+        gid = self.mount_a.get_global_id()
+        self.mount_a.kill()
+        self.fs.mds_asok(['session', 'evict', str(gid)])
+        self.mount_a.kill_cleanup()
+        self.mount_a._kill_background(writer)
+
+        result = self.mount_b.run_shell(["stat", "-c", "%s %Y", "file"]).stdout.getvalue().split()
+        self.assertEqual(result, ["1000", "1000"])
+        self.mount_a.mount_wait()
+
+    def test_names_after_mds_restart(self):
+        """
+        That a client does not trust what an MDS has said about names once that MDS is
+        gone.  The next one cannot tell it that another client has changed them.
+        """
+        if not isinstance(self.mount_b, FuseMount):
+            self.skipTest("Test only works with ceph-fuse")
+
+        self.mount_a.run_shell_payload("mkdir dir && cd dir && touch name{0..99} && sync")
+        self.mount_b.run_shell_payload("ls -l dir > /dev/null && rm dir/name*")
+        # these changes are probably not in the journal yet
+        self.fs.rank_fail()
+        self.fs.wait_for_daemons()
+
+        self.mount_a.run_shell_payload("cd dir && touch name{0..99}")
+        names = self.mount_b.run_shell_payload(
+            "for i in {0..99}; do test -e dir/name$i || echo name$i; done").stdout.getvalue().split()
+        self.assertEqual(names, [])
+
     def test_dir_fsync(self):
         self._test_fsync(True);
 
