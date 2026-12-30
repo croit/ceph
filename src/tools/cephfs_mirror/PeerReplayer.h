@@ -21,15 +21,23 @@ class FSMirror;
 class PeerReplayerAdminSocketHook;
 class ServiceDaemon;
 struct SnapSyncStat {
+  // The service daemon reads this without PeerReplayer::m_lock.  So whoever
+  // changes a member that is not atomic needs both locks, see update().
+  mutable std::mutex stat_lock;
+  template <typename F> void update(F&& f) {
+    std::scoped_lock locker(stat_lock);
+    f();
+  }
+
   std::atomic <uint64_t> nr_failures = 0; // number of consecutive failures
   boost::optional<monotime> last_failed; // lat failed timestamp
   boost::optional<std::string> last_failed_reason;
   bool failed = false; // hit upper cap for consecutive failures
   boost::optional<std::pair<uint64_t, std::string>> last_synced_snap;
   boost::optional<std::pair<uint64_t, std::string>> current_syncing_snap;
-  uint64_t synced_snap_count = 0;
-  uint64_t deleted_snap_count = 0;
-  uint64_t renamed_snap_count = 0;
+  std::atomic<uint64_t> synced_snap_count = 0;
+  std::atomic<uint64_t> deleted_snap_count = 0;
+  std::atomic<uint64_t> renamed_snap_count = 0;
   monotime last_synced = clock::zero();
   boost::optional<double> last_sync_duration;
   boost::optional<uint64_t>
@@ -46,15 +54,15 @@ struct SnapSyncStat {
   }
   SnapSyncStat() : dir_lock_key(generate64BitID()) {}
   struct SyncStat {
-    uint64_t rfiles = 0;
-    uint64_t rbytes = 0;
+    std::atomic<uint64_t> rfiles{0};
+    std::atomic<uint64_t> rbytes{0};
     std::string diff_base = "";
-    uint64_t files_in_flight = 0;
-    uint64_t files_data_synced = 0;
+    std::atomic<uint64_t> files_in_flight{0};
+    std::atomic<uint64_t> files_data_synced{0};
     std::atomic<uint64_t> files_attr_synced{0};
     std::atomic<uint64_t> files_deleted{0};
     std::atomic<uint64_t> files_skipped{0};
-    uint64_t file_bytes_synced = 0;
+    std::atomic<uint64_t> file_bytes_synced{0};
     std::atomic<uint64_t> symlink_synced{0};
     std::atomic<uint64_t> dir_created{0};
     std::atomic<uint64_t> dir_deleted{0};
@@ -64,14 +72,14 @@ struct SnapSyncStat {
     boost::optional<monotime> start_time;
     SyncStat() : start_time(boost::none) {}
     SyncStat(const SyncStat &other)
-        : rfiles(other.rfiles), rbytes(other.rbytes),
+        : rfiles(other.rfiles.load()), rbytes(other.rbytes.load()),
           diff_base(other.diff_base),
-          files_in_flight(other.files_in_flight),
-          files_data_synced(other.files_data_synced),
+          files_in_flight(other.files_in_flight.load()),
+          files_data_synced(other.files_data_synced.load()),
           files_attr_synced(other.files_attr_synced.load()),
           files_deleted(other.files_deleted.load()),
           files_skipped(other.files_skipped.load()),
-          file_bytes_synced(other.file_bytes_synced),
+          file_bytes_synced(other.file_bytes_synced.load()),
           symlink_synced(other.symlink_synced.load()),
           dir_created(other.dir_created.load()),
           dir_deleted(other.dir_deleted.load()),
@@ -80,15 +88,15 @@ struct SnapSyncStat {
           cache_hit(other.cache_hit.load()) {}
     SyncStat &operator=(const SyncStat &other) {
       if (this != &other) { // Self-assignment check
-        rfiles = other.rfiles;
-        rbytes = other.rbytes;
+        rfiles.store(other.rfiles.load());
+        rbytes.store(other.rbytes.load());
         diff_base = other.diff_base;
-        files_in_flight = other.files_in_flight;
-        files_data_synced = other.files_data_synced;
+        files_in_flight.store(other.files_in_flight.load());
+        files_data_synced.store(other.files_data_synced.load());
         files_attr_synced.store(other.files_attr_synced.load());
         files_deleted.store(other.files_deleted.load());
         files_skipped.store(other.files_skipped.load());
-        file_bytes_synced = other.file_bytes_synced;
+        file_bytes_synced.store(other.file_bytes_synced.load());
         symlink_synced.store(other.symlink_synced.load());
         dir_created.store(other.dir_created.load());
         dir_deleted.store(other.dir_deleted.load());
@@ -176,7 +184,16 @@ struct SnapSyncStat {
     }
   };
   SyncStat last_stat, current_stat;
+  void set_diff_base(const std::string &diff_base) {
+    update([&] { current_stat.set_diff_base(diff_base); });
+  }
+  void start(uint64_t rfiles, uint64_t rbytes) {
+    current_stat.rfiles = rfiles;
+    current_stat.rbytes = rbytes;
+    update([&] { current_stat.start_timer(); });
+  }
   void reset_stats(int r) {
+    std::scoped_lock locker(stat_lock);
     if (r == 0) {
       last_stat = current_stat;
       last_stat.start_time = boost::none;
@@ -185,6 +202,7 @@ struct SnapSyncStat {
     sync_bytes = 0;
   }
   void dump_stats(Formatter *f) {
+    std::scoped_lock locker(stat_lock);
     if (failed) {
       f->dump_string("state", "failed");
       if (last_failed_reason) {
@@ -737,8 +755,10 @@ private:
   void _set_last_synced_snap(const std::string &dir_root, uint64_t snap_id,
                             const std::string &snap_name) {
     auto &sync_stat = m_snap_sync_stats.at(dir_root);
-    sync_stat->last_synced_snap = std::make_pair(snap_id, snap_name);
-    sync_stat->current_syncing_snap = boost::none;
+    sync_stat->update([&] {
+      sync_stat->last_synced_snap = std::make_pair(snap_id, snap_name);
+      sync_stat->current_syncing_snap = boost::none;
+    });
   }
   void set_last_synced_snap(const std::string &dir_root, uint64_t snap_id,
                             const std::string &snap_name) {
@@ -749,12 +769,14 @@ private:
                                 const std::string &snap_name) {
     std::scoped_lock locker(m_lock);
     auto &sync_stat = m_snap_sync_stats.at(dir_root);
-    sync_stat->current_syncing_snap = std::make_pair(snap_id, snap_name);
+    sync_stat->update([&] {
+      sync_stat->current_syncing_snap = std::make_pair(snap_id, snap_name);
+    });
   }
   void clear_current_syncing_snap(const std::string &dir_root) {
     std::scoped_lock locker(m_lock);
     auto &sync_stat = m_snap_sync_stats.at(dir_root);
-    sync_stat->current_syncing_snap = boost::none;
+    sync_stat->update([&] { sync_stat->current_syncing_snap = boost::none; });
   }
   void inc_deleted_snap(const std::string &dir_root) {
     std::scoped_lock locker(m_lock);
@@ -772,9 +794,11 @@ private:
     std::scoped_lock locker(m_lock);
     _set_last_synced_snap(dir_root, snap_id, snap_name);
     auto &sync_stat = m_snap_sync_stats.at(dir_root);
-    sync_stat->last_synced = clock::now();
-    sync_stat->last_sync_duration = duration;
-    sync_stat->last_sync_bytes = sync_bytes;
+    sync_stat->update([&] {
+      sync_stat->last_synced = clock::now();
+      sync_stat->last_sync_duration = duration;
+      sync_stat->last_sync_bytes = sync_bytes;
+    });
     ++sync_stat->synced_snap_count;
   }
   void inc_sync_bytes(SnapSyncStat &sync_stat, uint64_t b);

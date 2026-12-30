@@ -328,9 +328,9 @@ void PeerReplayer::_inc_failed_count(const std::string &dir_root) {
   auto max_failures = g_ceph_context->_conf.get_val<uint64_t>(
   "cephfs_mirror_max_consecutive_failures_per_directory");
   auto &sync_stat = m_snap_sync_stats.at(dir_root);
-  sync_stat->last_failed = clock::now();
+  sync_stat->update([&] { sync_stat->last_failed = clock::now(); });
   if (++sync_stat->nr_failures >= max_failures && !sync_stat->failed) {
-    sync_stat->failed = true;
+    sync_stat->update([&] { sync_stat->failed = true; });
     ++m_service_daemon_stats.failed_dir_count;
     m_service_daemon->add_or_update_peer_attribute(m_filesystem.fscid, m_peer,
                                                    SERVICE_DAEMON_FAILED_DIR_COUNT_KEY,
@@ -347,9 +347,11 @@ void PeerReplayer::_reset_failed_count(const std::string &dir_root) {
                                                    m_service_daemon_stats.recovered_dir_count);
   }
   sync_stat->nr_failures.store(0);
-  sync_stat->failed = false;
-  sync_stat->last_failed = boost::none;
-  sync_stat->last_failed_reason = boost::none;
+  sync_stat->update([&] {
+    sync_stat->failed = false;
+    sync_stat->last_failed = boost::none;
+    sync_stat->last_failed_reason = boost::none;
+  });
 }
 
 bool PeerReplayer::should_backoff(DirRegistry* registry, int *retval) {
@@ -986,7 +988,9 @@ int PeerReplayer::build_snap_map(const std::string &dir_root,
         std::scoped_lock locker(m_lock);
         auto stat_it = m_snap_sync_stats.find(dir_root);
         if (stat_it != m_snap_sync_stats.end()) {
-          stat_it->second->last_failed_reason = failed_reason;
+          auto &sync_stat = stat_it->second;
+          sync_stat->update(
+              [&] { sync_stat->last_failed_reason = failed_reason; });
         }
       }
       rv = -EINVAL;
@@ -4596,9 +4600,7 @@ int PeerReplayer::ll_do_synchronize(const std::string &dir_root,
   }
   sync_stat->reset_stats(-1); // of an attempt that has failed
   registry->sync_start(file_mirror_pool.sync_start(dir_root, sync_stat, true));
-  sync_stat->current_stat.rfiles = rfiles;
-  sync_stat->current_stat.rbytes = rbytes;
-  sync_stat->current_stat.start_timer();
+  sync_stat->start(rfiles, rbytes);
   registry->sync_pool = std::make_unique<DirSyncPool>(
       dir_scanning_thread, thread_pool_queue_size, dir_root, m_peer, sync_stat,
       this, registry);
@@ -4617,14 +4619,14 @@ int PeerReplayer::ll_do_synchronize(const std::string &dir_root,
 
   if (registry->snapdiff_fh.ll_info.p_info.inode != nullptr) {
     if (use_snapdiff_api) {
-      sync_stat->current_stat.set_diff_base("ll_local_snapdiff_diff_base_" +
+      sync_stat->set_diff_base("ll_local_snapdiff_diff_base_" +
                                             (*prev).first);
       dout(0) << ": started syncing of dir_root=" << dir_root
               << ", using snapdiff api" << dendl;
       syncm = new DirSnapDiffSync(m_local_mount, std::move(cur_entry), registry,
                                   sync_stat, registry->snapdiff_fh, this);
     } else {
-      sync_stat->current_stat.set_diff_base("ll_local_legacy_diff_base_" +
+      sync_stat->set_diff_base("ll_local_legacy_diff_base_" +
                                             (*prev).first);
       dout(0) << ": started syncing of dir_root=" << dir_root
               << ", using legacy calculation" << dendl;
@@ -4635,7 +4637,7 @@ int PeerReplayer::ll_do_synchronize(const std::string &dir_root,
   } else {
     dout(0) << ": started syncing of dir_root=" << dir_root
             << ", using remote as diff base" << dendl;
-    sync_stat->current_stat.set_diff_base("ll_remote");
+    sync_stat->set_diff_base("ll_remote");
     syncm = new DirBruteDiffSync(m_local_mount, std::move(cur_entry), registry,
                                  sync_stat, registry->remotediff_fh, this);
   }
@@ -4781,9 +4783,7 @@ int PeerReplayer::do_synchronize(const std::string &dir_root, const Snapshot &cu
   dout(0) << ": Number of dir scanning threads=" << dir_scanning_thread
           << dendl;
   registry->sync_start(file_mirror_pool.sync_start(dir_root, sync_stat));
-  sync_stat->current_stat.rfiles = rfiles;
-  sync_stat->current_stat.rbytes = rbytes;
-  sync_stat->current_stat.start_timer();
+  sync_stat->start(rfiles, rbytes);
   registry->sync_pool = std::make_unique<DirSyncPool>(
       dir_scanning_thread, thread_pool_queue_size, dir_root, m_peer, sync_stat,
       this, registry);
@@ -4794,12 +4794,12 @@ int PeerReplayer::do_synchronize(const std::string &dir_root, const Snapshot &cu
     // dout(0) << ": snapdiff-->" << dendl;
     std::shared_ptr<SyncEntry> cur_entry;
     if (use_snapdiff_api) {
-      sync_stat->current_stat.set_diff_base("local_snapdiff_diff_base_" +
+      sync_stat->set_diff_base("local_snapdiff_diff_base_" +
                                             (*prev).first);
       cur_entry =
           std::make_shared<SyncEntry>(".", ceph_snapdiff_info(), stx, 0);
     } else {
-      sync_stat->current_stat.set_diff_base("local_legacy_diff_base_" +
+      sync_stat->set_diff_base("local_legacy_diff_base_" +
                                             (*prev).first);
       cur_entry = std::make_shared<SyncEntry>(".", nullptr, stx, 0, true);
     }
@@ -4820,7 +4820,7 @@ int PeerReplayer::do_synchronize(const std::string &dir_root, const Snapshot &cu
   } else {
     dout(0) << ": started syncing of dir_root=" << dir_root
             << ", using remote as diff base" << dendl;
-    sync_stat->current_stat.set_diff_base("remote");
+    sync_stat->set_diff_base("remote");
     std::shared_ptr<SyncEntry> cur_entry =
         std::make_shared<SyncEntry>(".", nullptr, stx, 0, false);
     cur_entry->set_stat_known();

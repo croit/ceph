@@ -140,11 +140,6 @@ private:
     mirror_action.restarting = true;
   }
 
-  void _unset_restarting(const Filesystem &filesystem) {
-    auto &mirror_action = m_mirror_actions.at(filesystem);
-    mirror_action.restarting = false;
-  }
-
   bool _is_restarting(const Filesystem &filesystem) {
     auto &mirror_action = m_mirror_actions.at(filesystem);
     return mirror_action.restarting;

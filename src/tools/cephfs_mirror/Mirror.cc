@@ -191,7 +191,6 @@ struct Mirror::C_RestartMirroring : Context {
 
   void handle_enable_mirroring(int r) {
     mirror->handle_enable_mirroring(filesystem, peers, r);
-    mirror->_unset_restarting(filesystem);
     delete this;
   }
 
@@ -243,6 +242,10 @@ int Mirror::init_mon_client() {
 
   m_monc->set_messenger(m_msgr);
   m_msgr->add_dispatcher_head(m_monc);
+  // Not later: as soon as messages come, the messenger goes through the list of
+  // its dispatchers, and that is not protected.
+  m_cluster_watcher.reset(new ClusterWatcher(m_cct, m_monc, m_service_daemon.get(), m_listener));
+  m_msgr->add_dispatcher_tail(m_cluster_watcher.get());
   m_monc->set_want_keys(CEPH_ENTITY_TYPE_MON);
 
   int r = m_monc->init();
@@ -324,7 +327,9 @@ void Mirror::shutdown() {
 
 void Mirror::reopen_logs() {
   for (auto &[filesystem, mirror_action] : m_mirror_actions) {
-    mirror_action.fs_mirror->reopen_logs();
+    if (mirror_action.fs_mirror) {
+      mirror_action.fs_mirror->reopen_logs();
+    }
   }
   g_ceph_context->reopen_logs();
 }
@@ -356,6 +361,7 @@ void Mirror::handle_enable_mirroring(const Filesystem &filesystem,
   ceph_assert(mirror_action.action_in_progress);
 
   mirror_action.action_in_progress = false;
+  mirror_action.restarting = false; // only a restart has peers
   m_cond.notify_all();
   if (r < 0) {
     derr << ": failed to initialize FSMirror for filesystem=" << filesystem
@@ -600,9 +606,6 @@ void Mirror::run() {
   dout(20) << dendl;
 
   std::unique_lock locker(m_lock);
-  m_cluster_watcher.reset(new ClusterWatcher(m_cct, m_monc, m_service_daemon.get(), m_listener));
-  m_msgr->add_dispatcher_tail(m_cluster_watcher.get());
-
   m_cluster_watcher->init();
   m_cond.wait(locker, [this]{return m_stopping;});
 
