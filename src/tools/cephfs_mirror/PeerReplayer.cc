@@ -1563,7 +1563,12 @@ int FileSyncMechanism::ll_copy_to_remote() {
     return -EIO;
   }
 
+  // Close it before the mtime is set.  Otherwise, a sync of another directory could
+  // flush the mtime while we still have the caps for writing.  If this daemon dies then,
+  // the MDS recovers the file when it closes the session, and the file gets the time
+  // of the write.
   file_worker->state = FileMirrorPool::FileWorker::ThreadState::FILE_FTRUNC;
+  r_fh.reset();
   r = ll_update_remote_stat(true);
   if (r < 0) {
     derr << ": failed to populate low level stat of remote cur entry"
