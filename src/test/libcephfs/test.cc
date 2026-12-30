@@ -3989,6 +3989,47 @@ TEST(LibCephFS, SnapWithDataInCache) {
  * of snapshots, while it still has changes for one of the newer ones.  That happens
  * if others take snapshots elsewhere at the same time.
  */
+// A lookup below a file must fail, and must not leave anything behind.
+TEST(LibCephFS, LookupBelowFile) {
+  struct ceph_mount_info *cmount;
+  ASSERT_EQ(ceph_create(&cmount, NULL), 0);
+  ASSERT_EQ(ceph_conf_read_file(cmount, NULL), 0);
+  ASSERT_EQ(0, ceph_conf_parse_env(cmount, NULL));
+  ASSERT_EQ(0, ceph_conf_set(cmount, "client_cache_size", "10"));
+  ASSERT_EQ(0, ceph_mount(cmount, NULL));
+
+  std::string top = "/lookup_below_file_" + std::to_string(getpid());
+  ASSERT_EQ(0, ceph_mkdir(cmount, top.c_str(), 0777));
+  auto create = [&](const std::string& path) {
+    // executable, so that root gets as far as the lookup
+    int fd = ceph_open(cmount, path.c_str(), O_CREAT|O_WRONLY, 0755);
+    ASSERT_LE(0, fd);
+    ASSERT_EQ(0, ceph_close(cmount, fd));
+  };
+  std::string file = top + "/file", link = top + "/link";
+  struct ceph_statx stx;
+  create(file);
+  ASSERT_EQ(-CEPHFS_ENOTDIR, ceph_statx(cmount, (file + "/x").c_str(), &stx, 0, 0));
+  ASSERT_EQ(0, ceph_link(cmount, file.c_str(), link.c_str()));
+  for (auto& path : {file, link}) {
+    ASSERT_EQ(0, ceph_statx(cmount, path.c_str(), &stx, CEPH_STATX_NLINK, 0));
+    ASSERT_EQ(2u, stx.stx_nlink);
+  }
+  ASSERT_EQ(-CEPHFS_ENOTDIR, ceph_statx(cmount, (file + "/x").c_str(), &stx, 0, 0));
+  ASSERT_EQ(-CEPHFS_ENOTDIR, ceph_statx(cmount, (link + "/x/y").c_str(), &stx, 0, 0));
+
+  // now the client has to drop what it knows about the file
+  for (int i = 0; i < 50; i++)
+    create(top + "/other" + std::to_string(i));
+
+  for (int i = 0; i < 50; i++)
+    ASSERT_EQ(0, ceph_unlink(cmount, (top + "/other" + std::to_string(i)).c_str()));
+  ASSERT_EQ(0, ceph_unlink(cmount, link.c_str()));
+  ASSERT_EQ(0, ceph_unlink(cmount, file.c_str()));
+  ASSERT_EQ(0, ceph_rmdir(cmount, top.c_str()));
+  ceph_shutdown(cmount);
+}
+
 TEST(LibCephFS, SnapAfterHardLinkIsGone) {
   auto run = [](const std::string& top) {
     struct ceph_mount_info *writer, *other;
