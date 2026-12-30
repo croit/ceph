@@ -7419,6 +7419,11 @@ int Client::_lookup(const InodeRef& dir, const std::string& name, std::string& a
   int r = 0;
   Dentry *dn = NULL;
   bool did_lookup_request = false;
+  // Can the cache tell that a name does not exist?  Not in a snapshot: a null
+  // dentry there may just be a leftover (a directory only keeps the dentry that
+  // it was linked to last), and I_COMPLETE only says that somebody has read the
+  // whole directory.  Ask the MDS then.
+  const bool trust_negative = dir->snapid == CEPH_NOSNAP;
   // can only request shared caps
   mask &= CEPH_CAP_ANY_SHARED | CEPH_STAT_RSTAT;
   std::string dname = name;
@@ -7473,7 +7478,9 @@ relookup:
     ldout(cct, 20) << __func__ << " have " << *dn << " from mds." << dn->lease_mds
         << " ttl " << dn->lease_ttl << " seq " << dn->lease_seq << dendl;
 
-    if (!dn->inode || dn->inode->caps_issued_mask(mask, true)) {
+    if (!dn->inode && !trust_negative) {
+      ldout(cct, 20) << " null dentry in a snapshot, asking the mds" << dendl;
+    } else if (!dn->inode || dn->inode->caps_issued_mask(mask, true)) {
       ldout(cct, 25) << __func__ << " no inode or have caps" << dendl;
 
       if (_dentry_valid(dn)) {
@@ -7514,7 +7521,8 @@ relookup:
     }
   } else {
     // can we conclude ENOENT locally?
-    if (dir->caps_issued_mask(CEPH_CAP_FILE_SHARED, true) &&
+    if (trust_negative &&
+	dir->caps_issued_mask(CEPH_CAP_FILE_SHARED, true) &&
 	(dir->flags & I_COMPLETE)) {
       ldout(cct, 10) << __func__ << " concluded ENOENT locally for " << *dir << " dn '" << dname << "'" << dendl;
       return -CEPHFS_ENOENT;
