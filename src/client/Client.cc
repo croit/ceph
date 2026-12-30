@@ -1011,11 +1011,20 @@ void Client::update_inode_file_time(Inode *in, int issued, uint64_t time_warp_se
     ldout(cct, 30) << "Yay have enough caps to look at our times" << dendl;
     if (ctime > in->ctime) 
       in->ctime = ctime;
-    if (time_warp_seq > in->time_warp_seq) {
+    if (!in->is_dir() && (in->dirty_caps & CEPH_CAP_FILE_EXCL)) {
+      // We have set them, and nobody else could since (in a directory, the MDS does
+      // that for each new file).  The MDS does not know it yet.  It has also counted if
+      // this is the reply to a setattr of the btime.
+      if (time_warp_seq > in->time_warp_seq)
+	in->time_warp_seq = time_warp_seq;
+    } else if (time_warp_seq > in->time_warp_seq) {
       //the mds updated times, so take those!
       in->mtime = mtime;
       in->atime = atime;
       in->time_warp_seq = time_warp_seq;
+    } else if (time_warp_seq == in->time_warp_seq && !in->is_dir() &&
+	       (in->flushing_caps & CEPH_CAP_FILE_EXCL)) {
+      //these are ours, or the ones before the flush
     } else if (time_warp_seq == in->time_warp_seq) {
       //take max times
       if (mtime > in->mtime)
