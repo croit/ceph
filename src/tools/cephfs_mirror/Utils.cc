@@ -194,8 +194,12 @@ MountStatus get_mount_status(MountRef mount) {
   }
   JSONParser parser;
   if (parser.parse(buf, std::strlen(buf))) {
-    if (auto obj = parser.find_obj("blocklisted"); obj) {
-      status.blocklisted = obj->get_data() == "true";
+    // It does not always know that it is blocklisted.  If this happens while no MDS
+    // is active, the next one rejects it.
+    for (auto name : {"blocklisted", "rejected"}) {
+      if (auto obj = parser.find_obj(name); obj) {
+        status.blocklisted |= obj->get_data() == "true";
+      }
     }
     if (auto obj = parser.find_obj("lost_changes"); obj) {
       status.lost_changes = std::strtoull(obj->get_data().c_str(), nullptr, 10);
