@@ -15017,6 +15017,7 @@ int Client::_ll_create(Inode *parent, const char *name, mode_t mode,
 	if (*fhp) {
 	  int release_r = _release_fh(*fhp);
 	  ceph_assert(release_r == 0);  // during create, no async data ops should have happened
+	  *fhp = NULL;
 	}
 	goto out;
       }
