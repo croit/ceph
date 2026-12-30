@@ -5800,6 +5800,8 @@ void Client::_try_to_trim_inode(Inode *in, bool sched_inval)
   ldout(cct, 5) << __func__ << " in " << *in <<dendl;
 
   if (in->dir && !in->dir->dentries.empty()) {
+    // The directory can still be there, or get another name.
+    clear_dir_complete_and_ordered(in, true);
     for (auto p = in->dir->dentries.begin();
 	 p != in->dir->dentries.end(); ) {
       Dentry *dn = p->second;
@@ -12439,9 +12441,12 @@ void Client::refresh_snapdir_attrs(Inode *in, Inode *diri) {
   in->uid = diri->uid;
   in->gid = diri->gid;
   in->nlink = 1;
-  in->mtime = diri->snaprealm->last_modified;
-  in->ctime = in->mtime;
-  in->change_attr = diri->snaprealm->change_attr;
+  // no realm if there are no caps
+  if (diri->snaprealm) {
+    in->mtime = diri->snaprealm->last_modified;
+    in->ctime = in->mtime;
+    in->change_attr = diri->snaprealm->change_attr;
+  }
   in->btime = diri->btime;
   in->atime = diri->atime;
   in->size = diri->size;
@@ -14803,7 +14808,8 @@ uint32_t Client::ll_stripe_unit(Inode *in)
 uint64_t Client::ll_snap_seq(Inode *in)
 {
   std::scoped_lock lock(client_lock);
-  return in->snaprealm->seq;
+  // no realm if there are no caps, e.g. because the session was lost
+  return in->snaprealm ? (uint64_t)in->snaprealm->seq : 0;
 }
 
 int Client::ll_file_layout(Inode *in, file_layout_t *layout)

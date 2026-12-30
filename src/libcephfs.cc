@@ -726,13 +726,17 @@ extern "C" int ceph_open_snapdiff(struct ceph_mount_info* cmount,
     return -errno;
   }
 
+  auto absent = [](int r) {
+    return r == -CEPHFS_ENOENT || r == -CEPHFS_ENOTDIR;
+  };
   int r = ceph_opendir(cmount, full_path1, &(out->dir1));
   if (r != 0) {
     //it's OK to have one of the snap paths absent - attempting another one
-    r = ceph_opendir(cmount, full_path2, &(out->dir1));
+    if (absent(r))
+      r = ceph_opendir(cmount, full_path2, &(out->dir1));
     if (r != 0) {
-      // both snaps are absent, giving up
-      errno = ENOENT;
+      // both snaps are absent, or we cannot tell, giving up
+      errno = absent(r) ? ENOENT : -r;
       return -errno;
     }
     std::swap(snap1, snap2); // will use snap1 to learn snap_other below
@@ -2257,14 +2261,14 @@ ceph_ll_open_snapdiff(
   out->dir1 = out->dir_aux = nullptr;
   int r = ceph_ll_opendir(cmount, in1, &(out->dir1), perms);
   if (r != 0) {
-    errno = ENOENT;
-    return -errno;
+    errno = -r;
+    return r;
   }
   r = ceph_ll_opendir(cmount, in2, &(out->dir_aux), perms);
   if (r != 0) {
     ceph_close_snapdiff(out);
-    errno = ENOENT;
-    return -errno;
+    errno = -r;
+    return r;
   }
   return 0;
 }
