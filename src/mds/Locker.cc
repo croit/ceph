@@ -1698,7 +1698,10 @@ bool Locker::rdlock_start(SimpleLock *lock, MDRequestRef& mut, bool as_anon)
 bool Locker::nudge_log(SimpleLock *lock)
 {
    // as with xlockdone, or cap flush
-  if (lock->get_parent()->is_auth() && lock->is_unstable_and_locked() && lock->has_any_waiter()) {
+  // On a replica nobody waits for the lock here.  It is unstable because the
+  // auth MDS waits for our ack.
+  if (lock->is_unstable_and_locked() &&
+      (lock->has_any_waiter() || !lock->get_parent()->is_auth())) {
     dout(10) << __func__ << " YES " << *lock << " on " << *lock->get_parent() << dendl;
     // a queued client range removal holds this filelock's wrlock
     if (lock->get_type() == CEPH_LOCK_IFILE && !pending_range_trims.empty() &&
