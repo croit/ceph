@@ -627,6 +627,11 @@ void Client::dump_status(Formatter *f)
     f->dump_int("osd_epoch", osd_epoch);
     f->dump_int("osd_epoch_barrier", cap_epoch_barrier);
     f->dump_bool("blocklisted", blocklisted);
+    // Then all requests to it fail, until somebody mounts again.
+    f->dump_bool("rejected", std::any_of(
+      mds_sessions.begin(), mds_sessions.end(), [](const auto& p) {
+	return p.second->state == MetaSession::STATE_REJECTED;
+      }));
     f->dump_unsigned("lost_changes", lost_changes);
     f->dump_string("fs_name", mdsmap->get_fs_name());
   }
