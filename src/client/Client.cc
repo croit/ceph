@@ -15359,11 +15359,10 @@ int Client::ll_fsync(Fh *fh, bool syncdataonly)
 
   std::scoped_lock lock(client_lock);
   int r = _fsync(fh, syncdataonly);
-  if (r) {
-    // If we're returning an error, clear it from the FH
-    fh->take_async_err();
-  }
-  return r;
+  // Something may have gone wrong in the background, see fsync().  If we're
+  // returning an error, clear it from the FH.
+  int async_err = fh->take_async_err();
+  return r ? r : async_err;
 }
 
 int Client::ll_sync_inode(Inode *in, bool syncdataonly)
