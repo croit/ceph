@@ -2089,3 +2089,72 @@ class TestDeletedNamesInSnapshot(CephFSTestCase):
         self.fs.rank_fail()
         self.fs.wait_for_daemons()
         self.assertEqual(self._missing_names(), [])
+
+
+class TestSnapshotOfFilesOnTwoRanks(CephFSTestCase):
+    """
+    A directory can have hard links to files that belong to another rank.  Only
+    that rank knows which attributes they have in a snapshot.
+    """
+    MDSS_REQUIRED = 2
+    CLIENTS_REQUIRED = 2
+
+    FILES = 24
+
+    def _python(self, mount, script):
+        return mount.run_python(dedent(script).format(
+            path=mount.hostfs_mntpt, files=self.FILES))
+
+    def test_attributes_after_listing(self):
+        """
+        That a client which has listed the snapshot does not see the attributes
+        that the files have now.
+        """
+        self.fs.set_allow_new_snaps(True)
+        self.fs.set_max_mds(2)
+        status = self.fs.wait_for_daemons()
+        self.mount_a.run_shell(['mkdir', '-p', 'top/r0/d', 'top/r1/d'])
+        self.mount_a.setfattr('top', 'ceph.dir.pin', '0')
+        self.mount_a.setfattr('top/r1', 'ceph.dir.pin', '1')
+        self._wait_subtrees([('/top/r1', 1)], status=status, rank=1)
+
+        # every file has a name in both directories, and changes after the snapshot
+        self.mount_b.umount_wait()
+        self._python(self.mount_a, """
+            import os
+            def name(i, link):
+                return "{path}/top/r%d/d/%s%d" % ((i + link) % 2, "link" if link else "file", i)
+            for i in range({files}):
+                with open(name(i, 0), "w") as f:
+                    f.write("x" * 100)
+                os.utime(name(i, 0), (1000, 1000))
+                os.link(name(i, 0), name(i, 1))
+            os.sync()
+            os.mkdir("{path}/top/.snap/s")
+            for i in range({files}):
+                n = name(i, i // 2 % 2)
+                if i % 3 == 0:
+                    with open(n, "a") as f:
+                        f.write("y" * 1000)
+                elif i % 3 == 1:
+                    os.truncate(n, 10)
+                else:
+                    os.utime(n, (2000, 2000))
+            os.sync()
+            """)
+
+        self.mount_b.mount_wait()
+        wrong = json.loads(self._python(self.mount_b, """
+            import json, os
+            wrong = []
+            for r in ("r0/d", "r1/d"):
+                d = "{path}/top/.snap/s/" + r
+                for n in os.listdir(d):
+                    s = os.stat(d + "/" + n)
+                    with open(d + "/" + n) as f:
+                        data = f.read()
+                    if (s.st_size, s.st_mtime, data) != (100, 1000, "x" * 100):
+                        wrong.append([r, n, s.st_size, s.st_mtime, len(data)])
+            print(json.dumps(wrong))
+            """))
+        self.assertEqual(wrong, [])
