@@ -8197,9 +8197,13 @@ int Client::_do_setattr(Inode *in, struct ceph_statx *stx, int mask,
         stx->stx_size >= in->size) {
       if (stx->stx_size > in->size) {
         in->size = in->reported_size = stx->stx_size;
+        if (!(mask & CEPH_SETATTR_MTIME)) {
+          // stx only has a valid mtime if the caller wants to set it
+          in->mtime = in->ctime = ceph_clock_now();
+          in->time_warp_seq++;
+        }
         in->mark_caps_dirty(CEPH_CAP_FILE_EXCL);
         mask &= ~(CEPH_SETATTR_SIZE);
-        mask |= CEPH_SETATTR_MTIME;
       } else {
         // ignore it when size doesn't change
         mask &= ~(CEPH_SETATTR_SIZE);
