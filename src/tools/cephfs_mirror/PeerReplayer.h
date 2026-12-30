@@ -413,6 +413,11 @@ public:
 
 private:
   inline static const std::string PRIMARY_SNAP_ID_KEY = "primary_snap_id";
+  // in the metadata of the remote snapshots, and an xattr of the remote directory, see
+  // get_birth_times()
+  inline static const std::string BIRTH_TIMES_SINCE_KEY = "birth_times_since";
+  inline static const std::string BIRTH_TIMES_SINCE_XATTR =
+      "trusted.cephfs_mirror.birth_times_since";
 
   inline static const std::string SERVICE_DAEMON_FAILED_DIR_COUNT_KEY = "failure_count";
   inline static const std::string SERVICE_DAEMON_RECOVERED_DIR_COUNT_KEY = "recovery_count";
@@ -487,6 +492,26 @@ private:
     boost::optional<Snapshot> m_prev;
   };
 
+  // A copy gets the birth time of its source, see SyncMechanism::ll_update_remote_stat().
+  // Older versions of the mirror and other programs do not do that.
+  struct BirthTimes {
+    // Nobody else has made copies in this directory since then, by the clock that also
+    // makes the ctimes of the remote files.
+    uint64_t since = std::numeric_limits<uint64_t>::max();
+    // There was no snapshot then.  What was there is no copy that we have to doubt: it
+    // is there to save time, or it is where the source comes from.
+    bool seeded = false;
+    // the newest snapshot that we know of, it may be gone
+    uint64_t snap_id = 0;
+    bool known() const {
+      return since != std::numeric_limits<uint64_t>::max();
+    }
+    bool is_ours(const struct ceph_statx &rstx) const {
+      return (rstx.stx_mask & CEPH_STATX_CTIME) &&
+             (uint64_t)rstx.stx_ctime.tv_sec >= since;
+    }
+  };
+
   struct DirRegistry {
     int fd = -1;
     bool locked = false; // see lock_directory_before_sync
@@ -498,7 +523,14 @@ private:
     // If the remote side is the diff base: the newest snapshot that both sides have,
     // and when it was taken.  See ll_open_common_snapshot()
     FHandles::LL_Fhandle_Info::InodeInfo common_info;
+    Snapshot common_snap;
     time_t common_time = 0;
+    // this one or the diff base has been asked which files have been replaced
+    std::atomic<bool> looked_into_older = false;
+    Snapshot remote_snap; // the newest one there, or 0 if there is none
+    BirthTimes birth_times;
+    // cephfs_mirror_sync_from_remote at the start of the sync
+    bool repair = false;
     std::atomic<int> failed_reason = 0;
     int file_sync_queue_idx = -2;
     std::unique_ptr<C_SaferCond> sync_finish_cond;
@@ -728,6 +760,7 @@ private:
     std::map<uint64_t, std::string> snaps_deleted;
     std::map<uint64_t, std::pair<std::string, std::string>> snaps_renamed;
     Snapshot last_snap, cur_snap;
+    Snapshot remote_snap; // the newest one there
     bool has_snap_to_sync() const {
       return last_snap.second != cur_snap.second;
     }
@@ -954,6 +987,9 @@ private:
   enqueue_file_transfer(FileSyncMechanism *syncm, DirRegistry *registry,
                         std::shared_ptr<SnapSyncStat> &sync_stat,
                         std::queue<FileSyncMechanism *> *local_batch);
+  BirthTimes get_birth_times(const std::string &dir_root,
+                             const Snapshot &remote_snap);
+  int set_birth_times(const std::string &dir_root, const BirthTimes &birth_times);
   int get_snap_id_attr(const std::string &dir_root, const std::string &attr,
                        uint64_t *snap_id);
   int set_snap_id_attr(const std::string &dir_root, const std::string &attr,
@@ -1007,12 +1043,13 @@ protected:
   int ll_populate_cur_stat_and_cur_inode();
   int ll_populate_prev_stat_and_prev_inode();
   int ll_update_remote_stat(bool copied = false);
-  int ll_populate_remote_inode();
+  int ll_populate_remote_inode(struct ceph_statx *rstx = nullptr);
   bool ll_populate_remote_inode_with_diff_base();
   int ll_remote_file_op();
   int ll_unlink_cur_file_entry();
   int ll_remote_mkdir();
   unsigned int ll_cur_stat_mask() const;
+  unsigned int ll_prev_stat_mask() const;
   int ll_stat_in_older_snapshot(struct ceph_statx &pstx);
   bool ll_may_be_replaced_file();
   int ll_propagate_deleted_entries(int &cache_size);

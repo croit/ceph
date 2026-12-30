@@ -2365,8 +2365,7 @@ int SyncMechanism::ll_propagate_deleted_entries(int &cache_size) {
     }
     unsigned int extra_flags =
         (cache_size < replayer->max_element_in_cache_per_thread)
-            ? (CEPH_STATX_UID | CEPH_STATX_GID | CEPH_STATX_SIZE |
-               CEPH_STATX_MTIME)
+            ? ll_prev_stat_mask()
             : 0;
     InodeRawPtr p_inode_raw = nullptr;
     r = ceph_readdirplus_r(
@@ -2424,6 +2423,13 @@ unsigned int SyncMechanism::ll_cur_stat_mask() const {
          (registry->common_info.inode != nullptr ? CEPH_STATX_CTIME : 0);
 }
 
+unsigned int SyncMechanism::ll_prev_stat_mask() const {
+  // the birth time comes with the mode
+  return CEPH_STATX_MODE | CEPH_STATX_UID | CEPH_STATX_GID | CEPH_STATX_SIZE |
+         CEPH_STATX_MTIME |
+         (fh.p_mnt == replayer->m_remote_mount ? CEPH_STATX_CTIME : 0);
+}
+
 // What does the previous snapshot have with the name of the current entry?  If there
 // is none, because the remote side is the diff base: the newest one that both sides
 // have.  Returns -ENOENT also if it is known to be the same.
@@ -2439,6 +2445,8 @@ int SyncMechanism::ll_stat_in_older_snapshot(struct ceph_statx &pstx) {
   if (older.inode == nullptr || !changed) {
     return -ENOENT;
   }
+  // ll_do_synchronize() checks that the snapshot is still there after the scan
+  registry->looked_into_older = true;
   older.inode = nullptr;
   older.path = cur_entry->epath;
   older.gap = true;
@@ -2449,24 +2457,54 @@ int SyncMechanism::ll_stat_in_older_snapshot(struct ceph_statx &pstx) {
 }
 
 // Files are compared with the remote side by size and mtime after a failed sync, to
-// not copy them again.  But the remote file can still be the one that an older
-// snapshot had with this name: another file, which happens to have the same size and
-// mtime, e.g. because both come from archives that set it.  The same for symlinks.
+// not copy them again.  But the remote file can still be the copy of another file that
+// had this name before, and happens to have the same size and mtime, e.g. because both
+// come from archives that set it.  The same for symlinks.
 bool SyncMechanism::ll_may_be_replaced_file() {
   if (S_ISDIR(cur_entry->stx.stx_mode) ||
       fh.p_mnt != replayer->m_remote_mount) {
     return false;
   }
-  struct ceph_statx pstx;
-  int r = ll_stat_in_older_snapshot(pstx);
+
+  // A copy has the birth time of its source, see ll_update_remote_stat().
+  const struct ceph_statx &cstx = cur_entry->stx;
+  const struct ceph_statx &rstx = cur_entry->pstx;
+  bool same_birth = false;
+  if ((cstx.stx_mask & rstx.stx_mask & CEPH_STATX_BTIME) &&
+      (rstx.stx_mask & CEPH_STATX_CTIME) && cstx.stx_btime.tv_sec != 0) {
+    same_birth = cstx.stx_btime == rstx.stx_btime;
+    if (same_birth && !cur_entry->replaced()) {
+      return false;
+    }
+    // Do not judge the files that others have made: the remote side can also be older
+    // than the source, if the direction of the mirror was changed.  As long as there was
+    // no snapshot, somebody may have put more files there after our first attempt.  But
+    // then they are not older than the source, and not older than that attempt.
+    const auto &birth_times = registry->birth_times;
+    bool ours = birth_times.is_ours(rstx);
+    if (!same_birth && ours &&
+        (birth_times.snap_id != 0 || rstx.stx_btime < cstx.stx_btime ||
+         (uint64_t)rstx.stx_btime.tv_sec < birth_times.since)) {
+      return true;
+    }
+    // Repair what older versions of the mirror have missed, if somebody has asked for
+    // it: this cannot be a copy if nothing has happened to it since there is a source.
+    if (!same_birth && !ours && registry->repair && birth_times.known() &&
+        !birth_times.seeded && rstx.stx_ctime < cstx.stx_btime) {
+      return true;
+    }
+  }
+
+  struct ceph_statx ostx;
+  int r = ll_stat_in_older_snapshot(ostx);
   if (r == -ENOENT || r == -ENOTDIR) {
     return false;
   }
-  return r < 0 || ((pstx.stx_mode & S_IFMT) ==
-                       (cur_entry->stx.stx_mode & S_IFMT) &&
-                   pstx.stx_ino != cur_entry->stx.stx_ino &&
-                   pstx.stx_size == cur_entry->stx.stx_size &&
-                   pstx.stx_mtime == cur_entry->stx.stx_mtime);
+  return r < 0 || ((ostx.stx_mode & S_IFMT) == (cstx.stx_mode & S_IFMT) &&
+                   ostx.stx_ino != cstx.stx_ino &&
+                   ostx.stx_size == cstx.stx_size &&
+                   ostx.stx_mtime == cstx.stx_mtime &&
+                   (!same_birth || ostx.stx_btime == cstx.stx_btime));
 }
 
 int PeerReplayer::propagate_deleted_entries(
@@ -2845,6 +2883,7 @@ int PeerReplayer::ll_pre_sync_check_and_open_registry_inodes(
   if (registry->snapdiff_fh.ll_info.p_info.inode == nullptr) {
     ll_open_common_snapshot(dir_root, cur_path, current, registry);
   }
+  registry->birth_times = get_birth_times(dir_root, registry->remote_snap);
   return 0;
 }
 
@@ -2881,12 +2920,13 @@ void PeerReplayer::ll_open_common_snapshot(const std::string &dir_root,
     if (r < 0) {
       derr << ": failed to open snapshot=" << local->second << " of dir_root="
            << dir_root << ": " << cpp_strerror(r) << dendl;
-      return;
+      continue;
     }
     info.parent = std::make_shared<AncestorsLink>(info.parent, info.inode);
     info.path = "";
     info.gap = false;
     registry->common_info = info;
+    registry->common_snap = {local->second, local->first};
     // the clocks of the clients can differ
     registry->common_time = strtoll(btime, nullptr, 10) - 3600;
     dout(5) << ": dir_root=" << dir_root << ", newest common snapshot="
@@ -3189,8 +3229,12 @@ bool SyncMechanism::ll_populate_remote_inode_with_diff_base() { // need to be
   return false;
 }
 
-int SyncMechanism::ll_populate_remote_inode() {
+// If this asks for the file, @rstx gets the birth time and the ctime, or else a mask of 0.
+int SyncMechanism::ll_populate_remote_inode(struct ceph_statx *rstx) {
   int r = 0;
+  if (rstx) {
+    rstx->stx_mask = 0;
+  }
   if (!replayer->turn_off_assert) {
     ceph_assert(cur_entry->fh.ll_info.r_info.parent != nullptr);
     ceph_assert(cur_entry->fh.ll_info.r_info.parent->inode != nullptr);
@@ -3202,9 +3246,10 @@ int SyncMechanism::ll_populate_remote_inode() {
     return 0;
   }
   if (!ll_populate_remote_inode_with_diff_base()) {
-    struct ceph_statx rstx;
+    struct ceph_statx stx;
     r = replayer->ll_open_inode(replayer->m_remote_mount,
-                                cur_entry->fh.ll_info.r_info, rstx, 0,
+                                cur_entry->fh.ll_info.r_info, rstx ? *rstx : stx,
+                                rstx ? CEPH_STATX_BTIME | CEPH_STATX_CTIME : 0,
                                 replayer->m_remote_perms);
     if (r < 0) {
       return r;
@@ -3261,12 +3306,29 @@ int SyncMechanism::ll_update_remote_stat(bool copied) {
     return 0;
   }
 
-  r = ll_populate_remote_inode();
+  struct ceph_statx rstx;
+  r = ll_populate_remote_inode(&rstx);
   if (r < 0) {
     derr << ": failed to populate low level inode of remote cur entry="
          << abs_path(registry->dir_root, cur_entry->epath) << ": "
          << cpp_strerror(r) << dendl;
     return r;
+  }
+  if (!S_ISDIR(cstx.stx_mode) && (cstx.stx_mask & CEPH_STATX_BTIME)) {
+    // It tells which file this is a copy of, see ll_may_be_replaced_file().  If only
+    // the attributes change, that is known if the copy is not older than the source.
+    // An older one can be what an old version of the mirror has missed, but not if it
+    // was there before the first copy.
+    if (fh.p_mnt == replayer->m_remote_mount) {
+      rstx = pstx;
+    }
+    const auto &birth_times = registry->birth_times;
+    if (copied || cur_entry->create_fresh() ||
+        ((rstx.stx_mask & CEPH_STATX_BTIME) &&
+         (!(rstx.stx_btime < cstx.stx_btime) ||
+          (birth_times.seeded && !birth_times.is_ours(rstx))))) {
+      mask |= CEPH_SETATTR_BTIME;
+    }
   }
   if (!replayer->turn_off_assert) {
     ceph_assert(cur_entry->fh.ll_info.r_info.inode != nullptr);
@@ -3355,8 +3417,7 @@ int SyncMechanism::ll_populate_prev_stat_and_prev_inode() {
   int r = 0;
   bool purge_remote = cur_entry->purge_remote();
   bool create_fresh = cur_entry->create_fresh();
-  int mask = CEPH_STATX_MODE | CEPH_STATX_UID | CEPH_STATX_GID |
-             CEPH_STATX_SIZE | CEPH_STATX_MTIME;
+  int mask = ll_prev_stat_mask();
   // dout(0) << ": 1--->" << cur_entry->epath << ", purge_remote=" << purge_remote
   //         << ", create_fresh=" << create_fresh << dendl;
 
@@ -4325,10 +4386,12 @@ int DirBruteDiffSync::ll_sync_current_entry() {
   }
 
   if (S_ISDIR(cur_entry->stx.stx_mode) && !cur_entry->replaced() &&
-      !cur_entry->epath.empty() && registry->common_info.inode != nullptr) {
-    struct ceph_statx pstx;
-    if (ll_stat_in_older_snapshot(pstx) == 0 &&
-        pstx.stx_ino != cur_entry->stx.stx_ino) {
+      !cur_entry->create_fresh() && !cur_entry->epath.empty() &&
+      registry->common_info.inode != nullptr) {
+    struct ceph_statx ostx;
+    int older_r = ll_stat_in_older_snapshot(ostx);
+    if (older_r == 0 ? ostx.stx_ino != cur_entry->stx.stx_ino
+                     : older_r != -ENOENT && older_r != -ENOTDIR) {
       // another directory, so there are other files below it
       cur_entry->change_mask |= PeerReplayer::SyncEntry::REPLACED;
     }
@@ -4738,6 +4801,16 @@ int PeerReplayer::ll_do_synchronize(const std::string &dir_root,
   registry->sync_pool->sync_anyway(syncm, &local_stat, &local_batch);
   registry->wait_for_sync_finish();
 
+  if (registry->looked_into_older && !registry->failed && !registry->canceled) {
+    // Nobody asks the older snapshot any more, so it can go now.  But if that has
+    // happened before, or if its name belongs to another one, the answers were wrong.
+    r = check_snapshot(dir_root, registry->get_diff_base().value_or(
+                                     registry->common_snap));
+    if (r < 0) {
+      registry->set_failed(r);
+    }
+  }
+
   if (!local_batch.empty()) {
     file_mirror_pool.sync_file_data(&local_batch,
                                     registry->get_file_sync_queue_idx());
@@ -4982,12 +5055,16 @@ int PeerReplayer::synchronize(const std::string &dir_root,
 
   std::unique_lock<ceph::mutex> lock(m_lock);
   DirRegistry *registry = m_registered.at(dir_root);
+  registry->repair = sync_from_remote;
   lock.unlock();
   registry->lost_changes = get_mount_status(m_remote_mount).lost_changes;
   // nothing of the last snapshot may be left
   registry->snapdiff_fh = FHandles();
   registry->remotediff_fh = FHandles();
   registry->common_info = FHandles::LL_Fhandle_Info::InodeInfo();
+  registry->common_snap = {"", 0};
+  registry->looked_into_older = false;
+  registry->birth_times = BirthTimes();
 
   int sync_r = 0, r = 0;
   sync_r = use_low_level_api ? ll_do_synchronize(dir_root, current, prev)
@@ -5024,10 +5101,17 @@ int PeerReplayer::synchronize(const std::string &dir_root,
   }
 
   auto cur_snap_id_str{stringify(current.second)};
-  snap_metadata snap_meta[] = {
+  const auto &birth_times = registry->birth_times;
+  auto birth_times_str = stringify(birth_times.since) + " " +
+                         stringify((int)birth_times.seeded);
+  std::vector<snap_metadata> snap_meta = {
       {PRIMARY_SNAP_ID_KEY.c_str(), cur_snap_id_str.c_str()}};
+  if (birth_times.known()) {
+    snap_meta.push_back(
+        {BIRTH_TIMES_SINCE_KEY.c_str(), birth_times_str.c_str()});
+  }
   r = ceph_mksnap(m_remote_mount, dir_root.c_str(), current.first.c_str(), 0755,
-                  snap_meta, sizeof(snap_meta) / sizeof(snap_metadata));
+                  snap_meta.data(), snap_meta.size());
   if (r < 0) {
     derr << ": failed to snap remote directory dir_root=" << dir_root << ": "
          << cpp_strerror(r) << dendl;
@@ -5044,7 +5128,96 @@ int PeerReplayer::synchronize(const std::string &dir_root,
     return r;
   }
 
+  if (birth_times.known()) {
+    // for the time when this snapshot is gone, an error does no harm
+    registry->birth_times.snap_id = current.second;
+    set_birth_times(dir_root, birth_times);
+  }
+
   return (sync_r < 0 ? sync_r : r);
+}
+
+// Every remote snapshot that we take has the birth times in its metadata.  An xattr of
+// the directory also has them, together with the id of our newest snapshot: for the time
+// before the first one, and when all of them are gone.  If there is a newer snapshot
+// without them, others have made copies here.
+PeerReplayer::BirthTimes
+PeerReplayer::get_birth_times(const std::string &dir_root,
+                              const Snapshot &remote_snap) {
+  BirthTimes birth_times;
+  birth_times.snap_id = remote_snap.second;
+  int r = 0;
+  if (remote_snap.second != 0) {
+    snap_info info;
+    auto snap_path = snapshot_path(m_cct, dir_root, remote_snap.first);
+    r = ceph_get_snap_info(m_remote_mount, snap_path.c_str(), &info);
+    if (r < 0) {
+      derr << ": failed to fetch remote snap info for snap_path=" << snap_path
+           << ": " << cpp_strerror(r) << dendl;
+      return birth_times;
+    }
+    std::string value;
+    if (info.nr_snap_metadata) {
+      value = decode_snap_metadata(info.snap_metadata,
+                                   info.nr_snap_metadata)[BIRTH_TIMES_SINCE_KEY];
+      ceph_free_snap_info_buffer(&info);
+    }
+    char *end;
+    uint64_t since = std::strtoull(value.c_str(), &end, 10);
+    if (since) {
+      birth_times.since = since;
+      birth_times.seeded = std::strtoull(end, nullptr, 10);
+      return birth_times;
+    }
+  }
+
+  char val[96];
+  r = ceph_getxattr(m_remote_mount, dir_root.c_str(),
+                    BIRTH_TIMES_SINCE_XATTR.c_str(), val, sizeof(val) - 1);
+  if (r > 0) {
+    val[r] = '\0';
+    char *end;
+    uint64_t since = std::strtoull(val, &end, 10);
+    bool seeded = std::strtoull(end, &end, 10);
+    uint64_t snap_id = std::strtoull(end, nullptr, 10);
+    if (since && snap_id >= remote_snap.second) {
+      if (remote_snap.second == 0 && snap_id != 0) {
+        dout(0) << ": no common snapshot is left for dir_root=" << dir_root
+                << ", all files get copied again whose copies have not got the birth"
+                << " time of the source.  If the source was restored from the remote"
+                << " side with another program, remove the xattr '"
+                << BIRTH_TIMES_SINCE_XATTR << "' of the remote directory" << dendl;
+      }
+      birth_times.since = since;
+      birth_times.seeded = seeded;
+      birth_times.snap_id = snap_id;
+      return birth_times;
+    }
+  }
+  if (r >= 0 || r == -ENODATA) {
+    birth_times.since = ceph_clock_now().sec();
+    birth_times.seeded = remote_snap.second == 0;
+    r = set_birth_times(dir_root, birth_times);
+  } else {
+    derr << ": failed to fetch '" << BIRTH_TIMES_SINCE_XATTR
+         << "' for dir_root: " << dir_root << ": " << cpp_strerror(r) << dendl;
+  }
+  return r < 0 ? BirthTimes() : birth_times;
+}
+
+int PeerReplayer::set_birth_times(const std::string &dir_root,
+                                  const BirthTimes &birth_times) {
+  auto value = stringify(birth_times.since) + " " +
+               stringify((int)birth_times.seeded) + " " +
+               stringify(birth_times.snap_id);
+  int r = ceph_setxattr(m_remote_mount, dir_root.c_str(),
+                        BIRTH_TIMES_SINCE_XATTR.c_str(), value.c_str(),
+                        value.size(), 0);
+  if (r < 0) {
+    derr << ": error setting '" << BIRTH_TIMES_SINCE_XATTR
+         << "' on dir_root=" << dir_root << ": " << cpp_strerror(r) << dendl;
+  }
+  return r;
 }
 
 // 0 if it is not set.  An error is something else: the remote directory may be
@@ -5107,6 +5280,7 @@ int PeerReplayer::run_sync_plan(DirRegistry *registry, const SyncPlan &plan) {
             << "cur_snap.second=" << plan.cur_snap.second
             << ", last_snap.first=" << plan.last_snap.first
             << ", last_snap.second=" << plan.last_snap.second << dendl;
+    registry->remote_snap = plan.remote_snap;
     r = _do_sync_snaps(dir_root, plan.cur_snap, plan.last_snap);
   }
   return r;
@@ -5336,6 +5510,11 @@ int PeerReplayer::make_sync_plan(const std::string &dir_root, SyncPlan &plan) {
     auto last_synced_snap = remote_snap_map.rbegin();
     set_last_synced_snap(dir_root, last_synced_snap->first,
                          last_synced_snap->second);
+  }
+
+  if (!remote_snap_map.empty()) {
+    auto newest = remote_snap_map.rbegin();
+    plan.remote_snap = {newest->second, newest->first};
   }
 
   SnapshotPair snap_pair;
