@@ -1757,6 +1757,50 @@ class TestSnapFlush(CephFSTestCase):
         got = [self.mount_b.read_file(f'p1/d1/.snap/{f}/{f}') for f in files]
         self.assertEqual(got, ['old'] * 4)
 
+    def test_multimds_snapshot_after_witness_of_rename_fails(self):
+        """
+        That a new snapshot has everything in a directory that has been moved
+        from a directory with snapshots to another one, when the rank that has
+        a part of it has failed after that
+        """
+        a, b = self.mount_a, self.mount_b
+        self.fs.set_max_mds(2)
+        status = self.fs.wait_for_daemons()
+
+        # Rank 1 does the renames, rank 0 has a part of what is moved.  It goes
+        # on having something in src1, but not in src2.
+        parts = [f'src{i}/dir/part' for i in (1, 2)] + ['src1/other']
+        for d in parts + ['dst1', 'dst2']:
+            a.run_shell(['mkdir', '-p', f'p/{d}/sub'])
+        a.setfattr('p', 'ceph.dir.pin', '1')
+        for d in parts:
+            a.setfattr(f'p/{d}', 'ceph.dir.pin', '0')
+        self._wait_subtrees([('/p', 1)] + [(f'/p/{d}', 0) for d in parts],
+                            status=status, rank=0, path='/p', timeout=60)
+        for i in (1, 2):
+            a.run_shell(['mkdir', f'p/src{i}/.snap/a', f'p/dst{i}/.snap/b'])
+        # so that the journal of rank 0 starts with these
+        self.fs.rank_asok(['flush', 'journal'], rank=0, status=status)
+        for i in (1, 2):
+            sub = f'p/src{i}/dir/part/sub'
+            a.run_shell(['mkdir', f'{sub}/.snap/c'])
+            a.write_file(f'{sub}/f', 'old')
+            a.run_shell(['sync', sub])
+            a.run_shell(['mv', f'p/src{i}/dir', f'p/dst{i}/dir'])
+
+        self.fs.rank_fail(rank=0)
+        status = self.fs.wait_for_daemons()
+        for i in (1, 2):
+            a.run_shell(['timeout', '60', 'mkdir', f'p/dst{i}/.snap/new'])
+            b.run_shell(['timeout', '60', 'dd', 'if=/dev/zero', 'bs=3',
+                         f'of=p/dst{i}/dir/part/sub/f', 'count=1',
+                         'conv=notrunc,fsync'])
+        for i in (1, 2):
+            ino = a.path_to_ino(f'p/dst{i}')
+            self.assertIn(f'_new_{ino}', b.ls(f'p/dst{i}/dir/part/sub/.snap'))
+            f = f'p/dst{i}/.snap/new/dir/part/sub/f'
+            self.assertEqual(b.read_file(f).strip(), 'old')
+
     def test_multimds_move_hard_link_while_snapshot_is_created(self):
         """
         That a snapshot has the old state of a file that moves to another rank
