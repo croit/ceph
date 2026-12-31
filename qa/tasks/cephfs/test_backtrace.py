@@ -205,3 +205,64 @@ class TestBacktrace(CephFSTestCase):
         # quick test to check if the mds has handled backtrace update failure
         # on the deleted data pool without going read-only.
         self.mount_a.run_shell(["mkdir", "dir_y"])
+
+
+class TestBacktraceMultiMDS(CephFSTestCase):
+    # two active ranks and a standby that takes over the failed one
+    MDSS_REQUIRED = 3
+
+    def test_backtrace_in_default_pool_after_cross_rank_rename(self):
+        """
+        That a new file in another data pool than the default one, renamed
+        to a directory of another rank before its backtrace is stored, has
+        its backtrace in the default pool after the importing rank failed.
+
+        The rank that created the file forgets about the backtrace when it
+        exports the inode. The importer takes that over, but all that its
+        journal has for the inode is the rename.
+        """
+        nfiles = 5
+        self.fs.set_max_mds(2)
+        self.fs.wait_for_daemons()
+        default_pool = self.fs.get_data_pool_name()
+        pool = default_pool + '_second'
+        pool_id = self.fs.add_data_pool(pool)
+
+        # r1 is not empty: an empty directory is exported straight back
+        self.mount_a.run_shell_payload("mkdir r0 r1 links; touch r1/x")
+        self.mount_a.setfattr("r0", "ceph.dir.pin", "0")
+        self.mount_a.setfattr("r1", "ceph.dir.pin", "1")
+        self.mount_a.setfattr("r0", "ceph.dir.layout.pool", pool)
+        self._wait_subtrees([('/r1', 1)], status=self.fs.status(), rank=1,
+                            path='/r1', timeout=90)
+
+        self.mount_a.run_shell_payload(f"""
+for i in $(seq 1 {nfiles}); do echo data$i > r0/$i; done
+for i in $(seq 1 {nfiles}); do mv r0/$i r1/$i; ln r1/$i links/$i; done
+""")
+        inos = [self.mount_a.path_to_ino(f"r1/{i}")
+                for i in range(1, nfiles + 1)]
+
+        # Let rank 1 journal the renames; their segment is far from expiring.
+        # A rename that is not safe yet would be sent again by the client
+        # after the failover, which is not the case that is tested here.
+        time.sleep(10)
+        self.fs.rank_fail(rank=1)
+        self.fs.wait_for_daemons()
+
+        for r in self.fs.get_ranks():
+            self.fs.rank_asok(["flush", "journal"], rank=r['rank'])
+        for ino in inos:
+            backtrace = self.fs.read_backtrace(ino, pool=pool)
+            self.assertEqual(backtrace['pool'], pool_id)
+            backtrace = self.fs.read_backtrace(ino, pool=default_pool)
+            self.assertEqual(backtrace['pool'], pool_id)
+
+        # The other links need that when the inode is not in the cache.
+        self.mount_a.umount_wait()
+        self.fs.fail()
+        self.fs.set_joinable()
+        self.fs.wait_for_daemons()
+        self.mount_a.mount_wait()
+        for i in range(1, nfiles + 1):
+            self.assertEqual(self.mount_a.read_file(f"links/{i}"), f"data{i}")
