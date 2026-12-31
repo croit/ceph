@@ -1,3 +1,4 @@
+from io import StringIO
 import json
 import time
 import logging
@@ -1041,6 +1042,52 @@ touch pin/placeholder
         self.assertNotIn("f", diff.split())
 
         self.assertEqual(self.fs.rank_tell(["damage", "ls"]), [])
+
+    def test_lookup_of_trimmed_strays(self):
+        """
+        That lookups do not read a whole stray directory again and again when
+        its entries do not stay in cache.
+
+        A directory that is removed while a snapshot covers it moves to a stray
+        directory, and that is where a lookup in the snapshot has to find it.
+        """
+        ndirs = 1000
+        nlookups = 50
+        self.fs.set_allow_new_snaps(True)
+        # some suites run with keyed fetches (qa/cephfs/overrides)
+        self.config_set('mds', 'mds_dir_prefetch', True)
+
+        self.mount_a.run_shell(["mkdir", "-p", "p/d"])
+        self.mount_a.run_shell_payload(f"cd p/d && mkdir $(seq {ndirs})")
+        self.mount_a.run_shell(["mkdir", "p/.snap/s1"])
+        self.mount_a.run_shell_payload("cd p/d && rmdir *")
+        self.assertEqual(self.get_mdc_stat("num_strays"), ndirs)
+
+        def lookup_strays():
+            # Without the client's caps, nothing keeps the strays in cache.
+            self.mount_a.umount_wait()
+            self.fs.rank_tell(["flush", "journal"])
+            self.fs.rank_tell(["cache", "drop"])
+            self.mount_a.mount_wait()
+
+            whole = self.get_stat("mds", "dir_fetch_complete")
+            single = self.get_stat("mds", "dir_fetch_keys")
+            self.mount_a.run_shell_payload(
+                f"for i in $(seq {nlookups}); do stat p/.snap/s1/d/$i > /dev/null; done")
+            whole = self.get_stat("mds", "dir_fetch_complete") - whole
+            single = self.get_stat("mds", "dir_fetch_keys") - single
+            log.info(f"{nlookups} lookups: {whole} whole dirfrags, {single} single entries read")
+            return whole, single
+
+        # may read the whole stray directories, if nobody did that lately
+        lookup_strays()
+
+        whole, single = lookup_strays()
+        self.assertGreaterEqual(single, nlookups)
+
+        # nothing is missing
+        out = self.mount_a.run_shell_payload("ls p/.snap/s1/d | wc -l", stdout=StringIO())
+        self.assertEqual(int(out.stdout.getvalue().strip()), ndirs)
 
     def test_fancy_layout(self):
         """
