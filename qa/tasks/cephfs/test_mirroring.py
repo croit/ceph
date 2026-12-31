@@ -1269,6 +1269,32 @@ class TestMirroring(CephFSTestCase):
 
         self.disable_mirroring(self.primary_fs_name, self.primary_fs_id)
 
+    def test_mds_failover_while_mirror_daemon_is_stopped(self):
+        """ Test that the next MDS does not wait for a mirror daemon that is gone, with and
+        without a time limit for the sessions of the daemon.
+        """
+        pid = self.get_mirror_daemon_pid()
+        for timeout in ('0', '250'):
+            self.config_set('client.mirror', 'cephfs_mirror_local_timeout', timeout)
+            self.enable_mirroring(self.primary_fs_name, self.primary_fs_id)
+
+            # simulate non-responding mirror daemon by sending SIGSTOP
+            log.debug(f'SIGSTOP to cephfs-mirror pid {pid}')
+            self.mount_a.run_shell(['kill', '-SIGSTOP', pid])
+            try:
+                self.fs.rank_fail()
+                # Sessions that nobody uses are closed after 300 seconds
+                # (session_autoclose), it must not take that long.
+                self.fs.wait_for_daemons(timeout=150)
+                self.mount_a.run_shell(["touch", "file"])
+            finally:
+                log.debug('SIGCONT to cephfs-mirror')
+                self.mount_a.run_shell(['kill', '-SIGCONT', pid])
+
+            # wait for restart, which is after 30 seconds timeout (cephfs_mirror_restart_mirror_on_blocklist_interval)
+            time.sleep(60)
+            self.disable_mirroring(self.primary_fs_name, self.primary_fs_id)
+
     def test_cephfs_mirror_incremental_sync_with_type_mixup(self):
         """ Test incremental snapshot synchronization with file type changes.
 
