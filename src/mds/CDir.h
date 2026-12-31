@@ -485,6 +485,7 @@ public:
     fetch("", CEPH_NOSNAP, c, ignore_authpinnability);
   }
   void fetch_keys(const std::vector<dentry_key_t>& keys, MDSContext *c);
+  bool was_read_lately() const;
 
 #if 0  // unused?
   void wait_for_commit(Context *c, version_t v=0);
@@ -738,6 +739,9 @@ protected:
   dirfrag_load_vec_t pop_auth_subtree_nested;
 
   ceph::coarse_mono_time last_popularity_sample = ceph::coarse_mono_clock::zero();
+
+  // when somebody read the whole dirfrag the last time
+  ceph::coarse_mono_time last_whole_fetch = ceph::coarse_mono_clock::zero();
 
   elist<CInode*> pop_lru_subdirs;
 

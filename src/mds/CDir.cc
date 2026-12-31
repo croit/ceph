@@ -1522,6 +1522,18 @@ void CDir::last_put()
 
 // -----------------------
 // FETCH
+
+/* Lookups read a whole stray dirfrag at most once in this time.  Not less often
+ * either: a stray that no snapshot needs any more is only found and purged after
+ * it was loaded. */
+static constexpr auto STRAY_PREFETCH_INTERVAL = std::chrono::minutes(30);
+
+bool CDir::was_read_lately() const
+{
+  return !ceph::coarse_mono_clock::is_zero(last_whole_fetch) &&
+    ceph::coarse_mono_clock::now() - last_whole_fetch < STRAY_PREFETCH_INTERVAL;
+}
+
 void CDir::fetch(std::string_view dname, snapid_t last,
 		 MDSContext *c, bool ignore_authpinnability)
 {
@@ -1560,10 +1572,24 @@ void CDir::fetch(std::string_view dname, snapid_t last,
 
   // FIXME: to fetch a snap dentry, we need to get omap key in range
   //       [(name, last), (name, CEPH_NOSNAP))
-  if (!dname.empty() && last == CEPH_NOSNAP && !g_conf().get_val<bool>("mds_dir_prefetch")) {
-    dentry_key_t key(last, dname, inode->hash_dentry_name(dname));
-    fetch_keys({key}, c);
-    return;
+  if (!dname.empty() && last == CEPH_NOSNAP) {
+    bool prefetch = g_conf().get_val<bool>("mds_dir_prefetch");
+
+    if (prefetch && inode->is_stray() && was_read_lately()) {
+      // Everything in here was read a short time ago, but the cache could not
+      // keep it.  Strays have nothing to do with each other: do not read
+      // thousands of them again for each one that is looked up, for instance
+      // for each removed directory that a snapshot still has.
+      dout(10) << "fetch whole dirfrag was read lately, fetching the key only"
+	       << dendl;
+      prefetch = false;
+    }
+
+    if (!prefetch) {
+      dentry_key_t key(last, dname, inode->hash_dentry_name(dname));
+      fetch_keys({key}, c);
+      return;
+    }
   }
 
   if (c)
@@ -1577,6 +1603,7 @@ void CDir::fetch(std::string_view dname, snapid_t last,
 
   auth_pin(this);
   state_set(CDir::STATE_FETCHING);
+  last_whole_fetch = ceph::coarse_mono_clock::now();
 
   _omap_fetch(nullptr, nullptr);
 
