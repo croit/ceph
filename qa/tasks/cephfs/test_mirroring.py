@@ -1695,7 +1695,10 @@ class TestMirroring(CephFSTestCase):
         # create a directory in the remote fs and check status 'failed'
         self.mount_b.run_shell(['sudo', 'mkdir', remote_snap_path], omit_sudo=False)
         peer_uuid = self.get_peer_uuid(peer_spec)
-        with safe_while(sleep=1, tries=60, action=f'wait for failed status: {peer_spec}') as proceed:
+        # The directory counts as failed after 10 attempts in a row
+        # (cephfs_mirror_max_consecutive_failures_per_directory), and there is
+        # one every 10 seconds (cephfs_mirror_directory_scan_interval).
+        with safe_while(sleep=1, tries=150, action=f'wait for failed status: {peer_spec}') as proceed:
             while proceed():
                 res = self.mirror_daemon_command(f'peer status for fs: {self.primary_fs_name}',
                                                  'fs', 'mirror', 'peer', 'status',
@@ -1707,7 +1710,9 @@ class TestMirroring(CephFSTestCase):
                     break
         # remove the directory in the remote fs and check status restores to 'idle'
         self.mount_b.run_shell(['sudo', 'rmdir', remote_snap_path], omit_sudo=False)
-        with safe_while(sleep=1, tries=60, action=f'wait for idle status: {peer_spec}') as proceed:
+        # A failed directory is tried again after 60 seconds
+        # (cephfs_mirror_retry_failed_directories_interval).
+        with safe_while(sleep=1, tries=120, action=f'wait for idle status: {peer_spec}') as proceed:
             while proceed():
                 res = self.mirror_daemon_command(f'peer status for fs: {self.primary_fs_name}',
                                                  'fs', 'mirror', 'peer', 'status',
