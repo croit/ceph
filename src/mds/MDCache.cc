@@ -6191,11 +6191,18 @@ void MDCache::opened_undef_inode(CInode *in) {
 void MDCache::finish_snaprealm_reconnect(client_t client, SnapRealm *realm, snapid_t seq,
 					 map<client_t,ref_t<MClientSnap>>& updates)
 {
+  // It can have been evicted or blocklisted after it had reconnected.
+  Session *session = mds->sessionmap.get_session(entity_name_t::CLIENT(client.v));
+  if (!session) {
+    dout(10) << "finish_snaprealm_reconnect no session for client." << client << dendl;
+    return;
+  }
+
   if (seq < realm->get_newest_seq()) {
     dout(10) << "finish_snaprealm_reconnect client." << client << " has old seq " << seq << " < " 
 	     << realm->get_newest_seq() << " on " << *realm << dendl;
     auto snap = make_message<MClientSnap>(CEPH_SNAP_OP_UPDATE);
-    snap->bl = mds->server->get_snap_trace(client, realm);
+    snap->bl = mds->server->get_snap_trace(session, realm);
     updates.emplace(std::piecewise_construct, std::forward_as_tuple(client), std::forward_as_tuple(snap));
   } else {
     dout(10) << "finish_snaprealm_reconnect client." << client << " up to date"
