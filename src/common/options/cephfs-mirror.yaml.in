@@ -212,8 +212,10 @@ options:
 - name: cephfs_mirror_remote_timeout
   type: uint
   level: advanced
-  desc: time period after lazy connection remote mds will evict
-  long_desc: time period after lazy connection remote mds will evict
+  desc: seconds after which the remote MDS evicts a daemon that does not answer
+  long_desc: seconds after which the MDS of the remote file system evicts a daemon that
+    does not answer any more.  0 means that the daemon is treated like any other client
+    (session_timeout and session_autoclose of the file system).
   default: 0
   services:
   - cephfs-mirror
@@ -221,8 +223,10 @@ options:
 - name: cephfs_mirror_local_timeout
   type: uint
   level: advanced
-  desc: time period after lazy connection local mds will evict
-  long_desc: time period after lazy connection local mds will evict
+  desc: seconds after which the local MDS evicts a daemon that does not answer
+  long_desc: seconds after which the MDS of the local file system evicts a daemon that
+    does not answer any more.  0 means that the daemon is treated like any other client
+    (session_timeout and session_autoclose of the file system).
   default: 0
   services:
   - cephfs-mirror

@@ -155,8 +155,12 @@ int mount(RadosRef cluster, const Filesystem &filesystem, bool cross_check_fscid
     return r;
   }
 
-  // the MDS learns it when the session is opened
-  ceph_set_session_timeout(cmi, session_timeout);
+  // The MDS learns it when the session is opened.  Do not tell it 0, that means for
+  // ever.  When we are gone, the next MDS would wait for us before it lets anybody use
+  // the file system.
+  if (session_timeout > 0) {
+    ceph_set_session_timeout(cmi, session_timeout);
+  }
 
   r = ceph_mount(cmi, NULL);
   if (r < 0) {

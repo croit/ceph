@@ -441,14 +441,17 @@ void PeerReplayer::handle_conf_change(const ConfigProxy &conf,
   if (changed.count("cephfs_mirror_remote_timeout")) {
     remote_timeout =
         g_ceph_context->_conf.get_val<uint64_t>("cephfs_mirror_remote_timeout");
-    if (m_remote_mount) {
+    // 0 is used with the next connection, see mount()
+    if (m_remote_mount && remote_timeout > 0) {
       ceph_set_session_timeout(m_remote_mount, remote_timeout);
     }
   }
   if (changed.count("cephfs_mirror_local_timeout")) {
     local_timeout =
         g_ceph_context->_conf.get_val<uint64_t>("cephfs_mirror_local_timeout");
-    ceph_set_session_timeout(m_local_mount, local_timeout);
+    if (local_timeout > 0) {
+      ceph_set_session_timeout(m_local_mount, local_timeout);
+    }
   }
   if (changed.count("cephfs_mirror_max_consecutive_failures_before_remote_sync")) {
     max_consecutive_failures_before_remote_sync = g_ceph_context->_conf.get_val<uint64_t>(
