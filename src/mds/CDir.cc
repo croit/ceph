@@ -2066,10 +2066,13 @@ void CDir::_omap_fetched(bufferlist& hdrbl, map<string, bufferlist>& omap,
 	     << ", snap purge based on " << *snaps << dendl;
     // a partial fetch should not advance the marker otherwise a later
     // fetch will skip the stale check for snap dentries it never saw.
-    if (complete && get_num_snap_items() == 0) {
+    //
+    // The marker alone is no reason to write the dirfrag, it is saved with the
+    // next change.  To check the dentries again costs nearly nothing, but one
+    // removed snapshot would turn the next read of every directory in the
+    // file system into a write.
+    if (complete && get_num_snap_items() == 0)
       const_cast<snapid_t&>(fnode->snap_purged_thru) = realm->get_last_destroyed();
-      force_dirty = true;
-    }
   }
 
 
