@@ -472,6 +472,89 @@ class TestClientRecovery(CephFSTestCase):
             "for i in {0..99}; do test -e dir/name$i || echo name$i; done").stdout.getvalue().split()
         self.assertEqual(names, [])
 
+    def _test_overwrite_while_mds_fails(self, shared):
+        """
+        A client has opened old files to overwrite them, and the MDS fails before this is
+        in its journal.  If shared, another client knows these files, too.
+        """
+        if not isinstance(self.mount_a, FuseMount):
+            self.skipTest("Testing libcephfs function")
+
+        self.mount_a.run_shell_payload(
+            "mkdir dir && for i in {0..9}; do echo old > dir/file$i; done && sync")
+        # The next MDS must not find these files in the journal.  Do it twice, because the MDS
+        # writes about them again when the client has gone.
+        self.mount_a.umount_wait()
+        for _ in range(2):
+            time.sleep(5)
+            self.fs.rank_tell(["flush", "journal"])
+
+        # ceph-fuse asks the MDS again before it writes, that would hide the problem
+        go = os.path.join(self.mount_a.test_dir, "overwrite_now")
+        writer = self.mount_a._run_python(dedent(f"""
+            import cephfs as libcephfs
+            import os, threading, time
+
+            fs = libcephfs.LibCephFS(conffile='')
+            fs.mount()
+
+            def overwrite(i):
+                fd = fs.open("/dir/file%d" % i, os.O_WRONLY | os.O_TRUNC)
+                fs.write(fd, b"new %d" % i, 0)
+                fs.close(fd)
+
+            # after this, the MDS does not have to read anything any more
+            for i in range(10):
+                fs.lstat("/dir/file%d" % i)
+            fs.mkdir("/dir/ready", 0o755)
+            while not os.path.exists("{go}"):
+                time.sleep(0.1)
+            os.unlink("{go}")
+            threads = [threading.Thread(target=overwrite, args=(i,)) for i in range(10)]
+            for thread in threads:
+                thread.start()
+            for thread in threads:
+                thread.join()
+            fs.shutdown()
+            """))
+        self.mount_a.background_procs.append(writer)
+        self.mount_b.wait_for_visible("dir/ready")
+        if shared:
+            self.mount_b.run_shell(["ls", "-l", "dir"])
+
+        # The MDS opens the files, but it can not write this down anywhere, neither in its
+        # journal nor in the table of open files.
+        self.run_ceph_cmd("osd", "pause")
+        try:
+            self.mount_a.client_remote.run(args=["touch", go])
+            time.sleep(5)
+            self.assertFalse(writer.finished)
+            self.fs.rank_fail()
+        finally:
+            self.run_ceph_cmd("osd", "unpause")
+        self.fs.wait_for_daemons()
+        self.wait_until_true(lambda: writer.finished, timeout=60)
+        writer.wait()
+
+        # and no MDS has crashed
+        for mds_id in self.mds_cluster.mds_ids:
+            self.assertTrue(self.mds_cluster.mds_is_running(mds_id))
+        content = self.mount_b.run_shell_payload(
+            "for i in {0..9}; do cat dir/file$i; echo; done").stdout.getvalue().splitlines()
+        self.assertEqual(content, [f"new {i}" for i in range(10)])
+
+    def test_overwrite_while_mds_fails(self):
+        """
+        That a client can go on writing after an MDS failover.
+        """
+        self._test_overwrite_while_mds_fails(shared=False)
+
+    def test_overwrite_shared_while_mds_fails(self):
+        """
+        That the next MDS does not crash.
+        """
+        self._test_overwrite_while_mds_fails(shared=True)
+
     def test_dir_fsync(self):
         self._test_fsync(True);
 
