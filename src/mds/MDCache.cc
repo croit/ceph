@@ -5776,13 +5776,15 @@ void MDCache::prepare_realm_split(SnapRealm *realm, client_t client, inodeno_t i
   auto it = splits.find(client);
   if (it != splits.end()) {
     snap = it->second;
-    snap->head.op = CEPH_SNAP_OP_SPLIT;
   } else {
     snap = make_message<MClientSnap>(CEPH_SNAP_OP_SPLIT);
     splits.emplace(std::piecewise_construct, std::forward_as_tuple(client), std::forward_as_tuple(snap));
-    snap->head.split = realm->inode->ino();
     snap->bl = mds->server->get_snap_trace(client, realm);
-
+  }
+  if (!snap->head.split) {
+    // It is new, or it was an update from finish_snaprealm_reconnect().
+    snap->head.op = CEPH_SNAP_OP_SPLIT;
+    snap->head.split = realm->inode->ino();
     for (const auto& child : realm->open_children)
       snap->split_realms.push_back(child->inode->ino());
   }
