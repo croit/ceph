@@ -1378,7 +1378,9 @@ void EMetaBlob::replay(MDSRank *mds, LogSegment *logseg, int type, MDPeerUpdate 
       }
       if (fb.is_dirty())
 	in->_mark_dirty(logseg);
-      if (fb.is_dirty_parent())
+      // Older versions also journaled this for the copies for snapshots.  They
+      // must not overwrite the backtrace of the live inode with its old place.
+      if (fb.is_dirty_parent() && fb.dnlast == CEPH_NOSNAP)
 	in->mark_dirty_parent(logseg, fb.is_dirty_pool());
       if (fb.need_snapflush())
 	logseg->open_files.push_back(&in->item_open_file);

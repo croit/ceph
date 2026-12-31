@@ -465,7 +465,10 @@ private:
     const auto& pi = in->get_projected_inode();
     ceph_assert(pi->version > 0);
 
-    if ((state & fullbit::STATE_DIRTY) && pi->is_backtrace_updated())
+    // The backtrace is about the live inode.  A copy for a snapshot can look as
+    // if it had to be stored, too, but it has the old place of the inode.
+    if ((state & fullbit::STATE_DIRTY) && in->last == CEPH_NOSNAP &&
+	pi->is_backtrace_updated())
       state |= fullbit::STATE_DIRTYPARENT;
 
     bufferlist snapbl;
