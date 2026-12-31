@@ -1844,9 +1844,10 @@ void Server::reconnect_tick()
   for (auto session : remaining_sessions) {
     // Keep sessions that have specified timeout. These sessions will prevent
     // mds from going to active. MDS goes to active after they all have been
-    // killed or reclaimed.
-    if (session->info.client_metadata.find("timeout") !=
-	session->info.client_metadata.end()) {
+    // killed or reclaimed.  Only a session with a uuid can be reclaimed.
+    const auto& metadata = session->info.client_metadata;
+    if (metadata.find("timeout") != metadata.end() &&
+	metadata.find("uuid") != metadata.end()) {
       dout(1) << "reconnect keeps " << session->info.inst
 	      << ", need to be reclaimed" << dendl;
       client_reclaim_gather.insert(session->get_client());
