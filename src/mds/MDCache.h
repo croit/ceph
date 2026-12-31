@@ -576,9 +576,14 @@ class MDCache {
     return NULL;
   }
   void remove_replay_cap_reconnect(inodeno_t ino, client_t client) {
-    ceph_assert(cap_imports[ino].size() == 1);
-    ceph_assert(cap_imports[ino][client].size() == 1);
-    cap_imports.erase(ino);
+    auto p = cap_imports.find(ino);
+    ceph_assert(p != cap_imports.end());
+    ceph_assert(p->second.count(client) && p->second[client].size() == 1);
+    // Other clients can have caps for this inode, too.  If nobody reconnects them,
+    // export_remaining_imported_caps() tells these clients.
+    p->second.erase(client);
+    if (p->second.empty())
+      cap_imports.erase(p);
   }
   void wait_replay_cap_reconnect(inodeno_t ino, MDSContext *c) {
     cap_reconnect_waiters[ino].push_back(c);

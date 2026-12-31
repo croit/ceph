@@ -333,7 +333,11 @@ void Server::dispatch(const cref_t<Message> &m)
 	if (req->head.ino &&
 	    !session->have_completed_request(req->get_reqid().tid, nullptr)) {
 	  inodeno_t ino(req->head.ino);
-	  mdcache->add_replay_ino_alloc(ino);
+	  // This can also be the inode of an existing file.  Then the rejoin stage
+	  // has to load it, because clients have caps for it.
+	  if (session->info.prealloc_inos.contains(ino) ||
+	      mds->inotable->is_marked_free(ino))
+	    mdcache->add_replay_ino_alloc(ino);
 	  if (replay_unsafe_with_closed_session &&
 	      session->free_prealloc_inos.contains(ino)) {
 	    // don't purge inodes that will be created by later replay

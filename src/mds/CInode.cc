@@ -3580,13 +3580,19 @@ void CInode::move_to_realm(SnapRealm *realm)
 Capability *CInode::reconnect_cap(client_t client, const cap_reconnect_t& icr, Session *session)
 {
   Capability *cap = get_client_cap(client);
-  if (cap) {
+  if (cap && !cap->is_new()) {
     // FIXME?
     cap->merge(icr.capinfo.wanted, icr.capinfo.issued);
   } else {
-    cap = add_client_cap(client, session);
+    // A replayed request may have made a new cap, because we did not know this one
+    // yet.  The client has never heard of it.
+    int wanted = icr.capinfo.wanted;
+    if (cap)
+      wanted |= cap->wanted();
+    else
+      cap = add_client_cap(client, session);
     cap->set_cap_id(icr.capinfo.cap_id);
-    cap->set_wanted(icr.capinfo.wanted);
+    cap->set_wanted(wanted);
     cap->issue_norevoke(icr.capinfo.issued);
     cap->reset_seq();
   }
