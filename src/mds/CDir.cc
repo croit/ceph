@@ -1726,9 +1726,11 @@ public:
   bufferlist btbl;
   int ret1, ret2, ret3;
 
+  // Do not take the committing version here.  This commit may still wait for
+  // the finisher thread, so the first read can get the state before it.
   C_IO_Dir_OMAP_Fetched(CDir *d, MDSContext *f) :
     CDirIOContext(d), fin(f),
-    omap_version(d->get_committing_version()),
+    omap_version(d->get_committed_version()),
     ret1(0), ret2(0), ret3(0) { }
   void finish(int r) override {
     // check the correctness of backtrace
