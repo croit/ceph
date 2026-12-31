@@ -1504,6 +1504,34 @@ class TestSnapFlush(CephFSTestCase):
         self.assertEqual({f: b.read_file(f'd/.snap/s/{f}') for f in files},
                          {f: f'old {f}' for f in files})
 
+    def test_reader_of_moved_file_survives_mds_failure(self):
+        """
+        That a client gets a right message from a new MDS if another client has
+        moved a file that it reads to a directory with a snapshot of its own,
+        below one with a newer snapshot.  And that the next snapshot is right.
+        """
+        a, b = self.mount_a, self.mount_b
+        a.run_shell(['mkdir', '-p', 'd/sub'])
+        a.run_shell(['mkdir', 'd/sub/.snap/s'])
+        a.run_shell(['mkdir', 'd/.snap/newer'])
+        # The snapshots must not know the file, it gets a snaprealm otherwise.
+        a.write_file('d/sub/other', 'x')
+        a.write_file('d/f', 'one')
+        held = [a.open_background(f, write=False)
+                for f in ('d/sub/other', 'd/f')]
+        b.run_shell(['mv', 'd/f', 'd/sub/f'])
+
+        self.fs.rank_fail()
+        self.fs.wait_for_daemons(timeout=MDS_RESTART_GRACE)
+
+        a.write_file('d/sub/f', 'two')
+        b.run_shell(['mkdir', 'd/sub/.snap/s2'])
+        a.write_file('d/sub/f', 'three')
+        self.assertEqual(b.read_file('d/sub/.snap/s2/f').strip(), 'two')
+        self.assertEqual(b.read_file('d/sub/f').strip(), 'three')
+        for p in held:
+            a.kill_background(p)
+
     def test_client_is_evicted_while_mds_recovers(self):
         """
         That an MDS gets active when a client is evicted that has come back to
