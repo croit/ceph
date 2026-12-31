@@ -541,6 +541,7 @@ class MDCache {
   bool dump_inode(Formatter *f, uint64_t number);
   void dump_dir(Formatter *f, CDir *dir, bool dentry_dump=false);
 
+  void adjust_snaprealm_parents();
   void rejoin_start(MDSContext *rejoin_done_);
   void rejoin_gather_finish();
   void rejoin_send_rejoins();

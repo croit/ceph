@@ -4080,11 +4080,35 @@ void MDCache::dump_rejoin_status(Formatter *f) const
   f->close_section();
 }
 
+/*
+ * A directory that is moved to another snaprealm gets one of its own, and the
+ * snaprealms below it get that as their parent.  But the journal of a rank that
+ * was only a witness of the rename does not have the new one.  So after the
+ * replay the snaprealms below can still have the parent of the old place.
+ */
+void MDCache::adjust_snaprealm_parents()
+{
+  dout(10) << __func__ << dendl;
+  int count = 0;
+  for (auto& p : inode_map) {
+    SnapRealm *realm = p.second->snaprealm;
+    if (realm) {
+      realm->adjust_parent();
+      realm->invalidate_cached_snaps();
+    }
+
+    if (!(++count % mds->heartbeat_reset_grace()))
+      mds->heartbeat_reset();
+  }
+}
+
 void MDCache::rejoin_start(MDSContext *rejoin_done_)
 {
   dout(10) << "rejoin_start" << dendl;
   ceph_assert(!rejoin_done);
   rejoin_done.reset(rejoin_done_);
+
+  adjust_snaprealm_parents();
 
   rejoin_gather = recovery_set;
   // need finish opening cap inodes before sending cache rejoins

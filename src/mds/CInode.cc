@@ -3258,6 +3258,11 @@ void CInode::close_snaprealm(bool nojoin)
       //if (!nojoin)
       //snaprealm->parent->join(snaprealm);
     }
+    // An inode goes after everything below it.  What is left here has moved
+    // away, see MDCache::adjust_snaprealm_parents().
+    const auto children = snaprealm->open_children;
+    for (auto child : children)
+      child->adjust_parent();
     delete snaprealm;
     snaprealm = 0;
   }
