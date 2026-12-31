@@ -140,6 +140,46 @@ class TestBacktrace(CephFSTestCase):
         self.mount_a.mount_wait()
         self.assertEqual(self.mount_a.stat("file")["st_mtime"], mtime)
 
+    def test_backtrace_after_rename_with_snapshot_and_failover(self):
+        """
+        That the backtrace of a renamed file is right after the MDS has failed.
+        The copy of the file for a snapshot is still at the old place. When the
+        journal has been replayed, this place must not be stored.
+        """
+        # The rename has to be the last change of the file before the snapshot,
+        # so the client must not have anything to flush for it.
+        self.mount_a.run_shell_payload(
+            "mkdir -p dir/sub other; echo x > dir/sub/file; sync dir/sub/file")
+        self.mount_a.run_shell(["mv", "dir/sub/file", "dir/sub/old"])
+        file_ino = self.mount_a.path_to_ino("dir/sub/old")
+        self.mount_a.run_shell(["mkdir", "dir/.snap/s1"])
+
+        # The rename is the first event in a new segment of the journal. So it
+        # has the path to "sub", and "dir" with the new place comes first.
+        self.fs.mds_asok(["flush", "journal"])
+        backtrace = self.fs.read_backtrace(file_ino)
+        self.assertEqual(['old', 'sub', 'dir'], [a['dname'] for a in backtrace['ancestors']])
+        self.mount_a.run_shell(["mv", "dir/sub/old", "dir/new"])
+        self.mount_a.run_shell(["ln", "dir/new", "other/link"])
+        self.mount_a.run_shell(["sync", "dir/new"])
+
+        self.fs.rank_fail()
+        self.fs.wait_for_daemons()
+        self.fs.mds_asok(["flush", "journal"])
+        backtrace = self.fs.read_backtrace(file_ino)
+        self.assertEqual(['new', 'dir'], [a['dname'] for a in backtrace['ancestors']])
+
+        # An MDS that does not have the file in its cache needs the backtrace to
+        # find it for the hard link.
+        self.mount_a.umount_wait()
+        self.fs.rank_fail()
+        self.fs.wait_for_daemons()
+        self.mount_a.mount_wait()
+        self.assertEqual(self.mount_a.stat("other/link")["st_ino"], file_ino)
+        self.assertEqual(self.mount_a.run_shell(["cat", "dir/.snap/s1/sub/old"]).stdout.getvalue().strip(), "x")
+
+        self.mount_a.run_shell(["rmdir", "dir/.snap/s1"])
+
     def test_backtrace_flush_on_deleted_data_pool(self):
         """
         that the MDS does not go read-only when handling backtrace update errors
