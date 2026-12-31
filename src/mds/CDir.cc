@@ -2376,6 +2376,7 @@ public:
     dir(d), op_prio(pr) {
     metapool = dir->mdcache->mds->get_metadata_pool();
     version = dir->get_version();
+    fnode = dir->get_fnode();
     is_new = dir->is_new();
     to_set.swap(s);
     dfts.swap(bl);
@@ -2384,8 +2385,8 @@ public:
   }
 
   void finish(int r) override {
-    dir->_omap_commit_ops(r, op_prio, metapool, version, is_new, to_set, dfts,
-			  to_remove, stale_items);
+    dir->_omap_commit_ops(r, op_prio, metapool, version, *fnode, is_new, to_set,
+			  dfts, to_remove, stale_items);
   }
 
 private:
@@ -2393,6 +2394,7 @@ private:
   int op_prio;
   int64_t metapool;
   version_t version;
+  CDir::fnode_const_ptr fnode;	// dir->fnode may change without mds_lock
   bool is_new;
   vector<CDir::dentry_commit_item> to_set;
   bufferlist dfts;
@@ -2437,7 +2439,8 @@ void CDir::_encode_primary_inode_base(dentry_commit_item &item, bufferlist &dfts
 }
 
 // This is not locked by mds_lock
-void CDir::_omap_commit_ops(int r, int op_prio, int64_t metapool, version_t version, bool _new,
+void CDir::_omap_commit_ops(int r, int op_prio, int64_t metapool, version_t version,
+			    const fnode_t &_fnode, bool _new,
 			    vector<dentry_commit_item> &to_set, bufferlist &dfts,
                             vector<string>& to_remove,
 			    mempool::mds_co::compact_set<mempool::mds_co::string> &stales)
@@ -2488,7 +2491,7 @@ void CDir::_omap_commit_ops(int r, int op_prio, int64_t metapool, version_t vers
      */
     if (header) {
       bufferlist header;
-      encode(*fnode, header);
+      encode(_fnode, header);
       op.omap_set_header(header);
     }
 

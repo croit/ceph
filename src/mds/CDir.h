@@ -678,7 +678,8 @@ protected:
 
   // -- commit --
   void _commit(version_t want, int op_prio);
-  void _omap_commit_ops(int r, int op_prio, int64_t metapool, version_t version, bool _new,
+  void _omap_commit_ops(int r, int op_prio, int64_t metapool, version_t version,
+			const fnode_t &_fnode, bool _new,
 			std::vector<dentry_commit_item> &to_set, bufferlist &dfts,
 			std::vector<std::string> &to_remove,
 			mempool::mds_co::compact_set<mempool::mds_co::string> &_stale);
