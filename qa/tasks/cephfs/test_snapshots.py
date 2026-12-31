@@ -2162,7 +2162,7 @@ class TestSnapshotOfFilesOnTwoRanks(CephFSTestCase):
 
 class TestSnapshotReads(CephFSTestCase):
     """
-    What it costs to read the files of a snapshot.
+    Requests and writes that reading should not cause.
     """
     MDSS_REQUIRED = 1
     CLIENTS_REQUIRED = 2
@@ -2207,3 +2207,40 @@ class TestSnapshotReads(CephFSTestCase):
             """))
         self.assertEqual(wrong, [])
         self.assertLess(self._open_requests() - before, self.FILES // 10)
+
+    def test_list_after_snapshot_is_removed(self):
+        """
+        That the MDS does not write each directory that it reads after a snapshot has been
+        removed, only those with names that nobody needs any more.
+        """
+        self.fs.set_allow_new_snaps(True)
+        self._python(self.mount_a, """
+            import os
+            for i in range({files}):
+                os.makedirs("{path}/top/dir%d" % i)
+                open("{path}/top/dir%d/file" % i, "w").close()
+            open("{path}/top/dir0/other", "w").close()
+            """)
+        ino = self.mount_a.path_to_ino("top/dir0")
+        # The files must not change any more, so that the snapshot needs nothing but the
+        # name that is deleted.
+        self.mount_a.umount_wait()
+        self.fs.rank_tell(['flush', 'journal'])
+
+        self.mount_b.run_shell(["mkdir", "top/.snap/s"])
+        self.mount_b.run_shell(["rm", "top/dir0/file"])
+        self.fs.rank_tell(['flush', 'journal'])
+        self.mount_b.run_shell(["rmdir", "top/.snap/s"])
+        self.fs.rank_tell(['flush', 'journal'])
+        self.assertEqual(len(self.fs.list_dirfrag(ino)), 2)
+
+        # The next MDS has nothing in its cache, and its counters start from zero.
+        self.fs.rank_fail()
+        self.fs.wait_for_daemons()
+        names = self.mount_b.run_shell(["find", "top"]).stdout.getvalue().split()
+        self.assertEqual(len(names), 2 * self.FILES + 1)
+
+        self.fs.rank_tell(['flush', 'journal'])
+        writes = self.fs.rank_asok(['perf', 'dump', 'mds'])['mds']['dir_commit']
+        self.assertLess(writes, self.FILES // 10)
+        self.assertEqual(self.fs.list_dirfrag(ino), ["other_head"])
