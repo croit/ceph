@@ -1504,6 +1504,45 @@ class TestSnapFlush(CephFSTestCase):
         self.assertEqual({f: b.read_file(f'd/.snap/s/{f}') for f in files},
                          {f: f'old {f}' for f in files})
 
+    def test_client_is_evicted_while_mds_recovers(self):
+        """
+        That an MDS gets active when a client is evicted that has come back to
+        it already, and that has to be told something about its snapshots
+        """
+        a, b = self.mount_a, self.mount_b
+        a.run_shell(['mkdir', '-p', 'd/sub'])
+        a.run_shell(['mkdir', 'd/sub/.snap/s'])
+        a.run_shell(['mkdir', 'd/.snap/newer'])
+        a.write_file('d/sub/f', 'old')
+        self.fs.rank_asok(['flush', 'journal'])
+        held = self._open_rdwr(a, 'd/sub/f')
+        id_a, id_b = a.get_global_id(), b.get_global_id()
+
+        def reconnecting(client):
+            sessions = self.fs.rank_asok(['session', 'ls'])
+            return {s['id']: s['reconnecting'] for s in sessions}.get(client)
+
+        # The MDS waits for the other client meanwhile.
+        self._stop(b)
+        self.fs.fail()
+        self.fs.set_joinable()
+        self.fs.wait_for_state('up:reconnect', reject='up:active',
+                               timeout=MDS_RESTART_GRACE)
+        gid = self.fs.get_rank()['gid']
+        self.wait_until_true(lambda: reconnecting(id_a) is False, timeout=20)
+        self.run_ceph_cmd('osd', 'blocklist', 'add', a.get_global_addr())
+        self.wait_until_true(lambda: reconnecting(id_a) is None, timeout=20)
+        self.fs.rank_asok(['session', 'evict', str(id_b)])
+        self.fs.wait_for_state('up:active', timeout=MDS_RESTART_GRACE)
+        self.assertEqual(self.fs.get_rank()['gid'], gid)
+
+        self._resume(b)
+        a.kill_background(held)
+        for mount in (a, b):
+            mount.umount_wait(force=True)
+            mount.mount_wait()
+            self.assertEqual(mount.read_file('d/sub/f').strip(), 'old')
+
     def test_multimds_reader_does_not_wait_for_next_tick(self):
         """
         That a rank writes its journal at once if a reader on another rank waits
