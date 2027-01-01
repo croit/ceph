@@ -632,6 +632,8 @@ private:
     ceph_snapdiff_entry_t deleted_sibling;
     bool deleted_sibling_exist = false;
     bool stat_known = false;
+    // It has to go because the listing of the current snapshot does not have it
+    bool not_listed = false;
 
     SyncEntry() {}
 

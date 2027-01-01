@@ -1984,6 +1984,27 @@ int LL_DeleteMechanism::delete_entry(bool *pending) {
     ceph_assert(cur_entry->fh.ll_info.r_info.parent != nullptr);
     ceph_assert(cur_entry->fh.ll_info.r_info.parent->inode != nullptr);
   }
+  if (cur_entry->not_listed) {
+    // The MDS leaves out the names that it cannot open, for example a hard link to a
+    // damaged inode.  Only a lookup returns the error.  Be sure that it is really gone:
+    // ours may be the last good copy.  (This does not help if the directory or the entry
+    // itself is damaged.  The MDS says ENOENT for them, also in a lookup.)
+    struct ceph_statx cstx;
+    r = replayer->ll_open_inode(replayer->m_local_mount,
+                                cur_entry->fh.ll_info.c_info, cstx, 0,
+                                replayer->m_local_perms);
+    if (r != -ENOENT) {
+      std::string reason = "the listing of snapshot '" + fh.m_current.first +
+                           "' does not have '" + cur_entry->epath +
+                           "', but a lookup says: " +
+                           (r < 0 ? cpp_strerror(r) : "it is there");
+      derr << ": not deleting remote cur entry="
+           << abs_path(registry->dir_root, cur_entry->epath) << ": " << reason
+           << dendl;
+      sync_stat->update([&] { sync_stat->last_failed_reason = reason; });
+      return r < 0 ? r : -EIO;
+    }
+  }
   int unlink_r = 0;
   if (cur_entry->prev_d_type != DT_DIR) {
     unlink_r = ll_unlink_cur_file_entry();
@@ -2416,6 +2437,7 @@ int SyncMechanism::ll_propagate_deleted_entries(int &cache_size) {
               std::move(entry_path(cur_entry->epath, d_name)));
       d_entry->rollout(cur_entry->fh, d_name, replayer);
       d_entry->prev_d_type = (int)de.d_type;
+      d_entry->not_listed = true;
       d_entry->fh.ll_info.p_info.inode = std::move(p_inode);
       SyncMechanism *syncm =
           new LL_DeleteMechanism(replayer->m_local_mount, std::move(d_entry),
