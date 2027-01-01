@@ -5368,6 +5368,17 @@ void Client::update_snap_trace(MetaSession *session, const bufferlist& bl, SnapR
 	}
       }
 
+      // Which snapshots have been removed?  (Do not take the global snaprealm for that.  It
+      // has the snapshots of all others, and not every MDS has the same list.)
+      if (realm->ino != CEPH_INO_GLOBAL_SNAPREALM) {
+	std::set_difference(realm->my_snaps.begin(), realm->my_snaps.end(),
+			    info.my_snaps.begin(), info.my_snaps.end(),
+			    std::inserter(removed_snaps, removed_snaps.end()),
+			    std::greater<>());
+	while (removed_snaps.size() > 100000) // nobody is interested in the oldest ones
+	  removed_snaps.erase(removed_snaps.begin());
+      }
+
       // update
       realm->seq = info.seq();
       realm->created = info.created();
@@ -10453,6 +10464,11 @@ int Client::_open(const InodeRef& in, int flags, mode_t mode, Fh **fhp,
   if (in->snapid != CEPH_NOSNAP &&
       (flags & (O_WRONLY | O_RDWR | O_CREAT | O_TRUNC | O_APPEND))) {
     return -CEPHFS_EROFS;
+  }
+  if (removed_snaps.count(in->snapid)) {
+    // The MDS would say the same.  But if we have the caps, we do not ask it, and the
+    // OSDs return zeros for the data of a snapshot that is gone.
+    return -CEPHFS_ENOENT;
   }
 
   // use normalized flags to generate cmode

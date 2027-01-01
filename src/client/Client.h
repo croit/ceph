@@ -1655,6 +1655,7 @@ private:
   xlist<Inode*> delayed_list;
   int num_flushing_caps = 0;
   ceph::unordered_map<inodeno_t,SnapRealm*> snap_realms;
+  std::set<snapid_t> removed_snaps; // since we know the directory
   std::map<std::string, std::string> metadata;
 
   ceph::coarse_mono_time last_auto_reconnect;
