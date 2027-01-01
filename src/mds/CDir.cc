@@ -2100,8 +2100,12 @@ void CDir::_omap_fetched(bufferlist& hdrbl, map<string, bufferlist>& omap,
     // next change.  To check the dentries again costs nearly nothing, but one
     // removed snapshot would turn the next read of every directory in the
     // file system into a write.
-    if (complete && get_num_snap_items() == 0)
-      const_cast<snapid_t&>(fnode->snap_purged_thru) = realm->get_last_destroyed();
+    if (complete && get_num_snap_items() == 0) {
+      // not in place, a commit that is on its way may still have to write this one
+      auto _fnode = allocate_fnode(*fnode);
+      _fnode->snap_purged_thru = realm->get_last_destroyed();
+      reset_fnode(std::move(_fnode));
+    }
   }
 
 
@@ -2375,6 +2379,7 @@ public:
 		      mempool::mds_co::compact_set<mempool::mds_co::string> &&stales) :
     dir(d), op_prio(pr) {
     metapool = dir->mdcache->mds->get_metadata_pool();
+    oid = dir->get_ondisk_object();
     version = dir->get_version();
     fnode = dir->get_fnode();
     is_new = dir->is_new();
@@ -2385,16 +2390,18 @@ public:
   }
 
   void finish(int r) override {
-    dir->_omap_commit_ops(r, op_prio, metapool, version, *fnode, is_new, to_set,
-			  dfts, to_remove, stale_items);
+    dir->_omap_commit_ops(r, op_prio, metapool, oid, version, *fnode, is_new,
+			  to_set, dfts, to_remove, stale_items);
   }
 
 private:
   CDir *dir;
   int op_prio;
   int64_t metapool;
+  // finish() runs without mds_lock, so it must not take these from the CDir
+  object_t oid;
   version_t version;
-  CDir::fnode_const_ptr fnode;	// dir->fnode may change without mds_lock
+  CDir::fnode_const_ptr fnode;
   bool is_new;
   vector<CDir::dentry_commit_item> to_set;
   bufferlist dfts;
@@ -2439,8 +2446,8 @@ void CDir::_encode_primary_inode_base(dentry_commit_item &item, bufferlist &dfts
 }
 
 // This is not locked by mds_lock
-void CDir::_omap_commit_ops(int r, int op_prio, int64_t metapool, version_t version,
-			    const fnode_t &_fnode, bool _new,
+void CDir::_omap_commit_ops(int r, int op_prio, int64_t metapool, const object_t &oid,
+			    version_t version, const fnode_t &_fnode, bool _new,
 			    vector<dentry_commit_item> &to_set, bufferlist &dfts,
                             vector<string>& to_remove,
 			    mempool::mds_co::compact_set<mempool::mds_co::string> &stales)
@@ -2457,7 +2464,6 @@ void CDir::_omap_commit_ops(int r, int op_prio, int64_t metapool, version_t vers
 			 mdcache->mds->finisher));
 
   SnapContext snapc;
-  object_t oid = get_ondisk_object();
   object_locator_t oloc(metapool);
 
   map<string, bufferlist> _set;
