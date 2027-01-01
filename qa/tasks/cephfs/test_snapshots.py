@@ -1089,6 +1089,86 @@ class TestSnapFlush(CephFSTestCase):
                              ['0', '0', str(size)], snap)
         flush.wait()
 
+    def _run_in_two_steps(self, mount, first, second):
+        """
+        Start a program that stops itself after the first step.  Returns the
+        process and a function to send it a signal:  CONT for the second step.
+        """
+        marker = os.path.join(mount.test_dir, 'first_step')
+        p = mount._run_python('\n'.join(('import os, signal, time', dedent(first), dedent(f"""
+            with open("{marker}.tmp", "w") as f:
+                f.write(str(os.getpid()))
+            os.rename("{marker}.tmp", "{marker}")
+            os.kill(os.getpid(), signal.SIGSTOP)
+            """), dedent(second))))
+        mount.background_procs.append(p)
+        pid = self._wait_for_marker(mount, marker)
+        return p, lambda sig: mount.client_remote.run(args=['kill', f'-{sig}', pid])
+
+    def test_write_after_look_into_snapshot(self):
+        """
+        That clients can write to a file again when somebody has looked into a
+        new snapshot of it.  Here the request for the snapshot has to wait just
+        until the MDS is about to give the write caps back to the clients.
+        """
+        a, b = self.mount_a, self.mount_b
+        a.run_shell(['mkdir', 'd'])
+        a.write_file('d/f', 'x')
+        ino = a.path_to_ino('d/f')
+
+        def filelock(state):
+            inode = self.fs.rank_asok(['dump', 'inode', str(ino)])
+            return inode['filelock'].get('state', 'sync') == state
+
+        # With two writers, none of them gets the file for itself.
+        held = self._open_rdwr(b, 'd/f')
+        writer, signal_writer = self._run_in_two_steps(a, f"""
+            fd = os.open("{os.path.join(a.hostfs_mntpt, 'd/f')}", os.O_RDWR)
+            os.pwrite(fd, b"x", 0)
+            os.fsync(fd)
+            """, """
+            os.pwrite(fd, b"y", 0)
+            """)
+        other, signal_other = self._run_in_two_steps(a, """
+            import cephfs as libcephfs
+            fs = libcephfs.LibCephFS(conffile='')
+            fs.mount()
+            """, """
+            fs.stat("/d/f")
+            while True:
+                time.sleep(1)
+            """)
+        a.run_shell(['mkdir', 'd/.snap/s1'])
+        self.wait_until_true(lambda: filelock('mix'), timeout=30)
+
+        # The third client asks for the size, and the MDS has to wait for b.
+        self._stop(b)
+        signal_other('CONT')
+        self.wait_until_true(lambda: filelock('mix->sync'), timeout=30)
+        # The MDS gives the answer, and a cap with it, and wants that back at once.
+        signal_other('STOP')
+        self._resume(b)
+        self.wait_until_true(lambda: filelock('sync->mix'), timeout=30)
+        look = a.run_shell(['ls', 'd/.snap/s1'], wait=False)
+        self.wait_until_true(
+            lambda: 'waiting for clients to flush' in str(self.fs.rank_asok(['ops'])),
+            timeout=30)
+        signal_other('CONT')
+        self.wait_until_true(lambda: look.finished, timeout=30)
+
+        signal_writer('CONT')
+        try:
+            self.wait_until_true(lambda: writer.finished, timeout=30)
+        finally:
+            # A write that hangs cannot be killed, but this makes the MDS look at
+            # the locks again.
+            b.run_shell(['chmod', '600', 'd/f'])
+        writer.wait()
+        self.assertEqual(b.read_file('d/f').strip(), 'y')
+        self.assertEqual(b.read_file('d/.snap/s1/f').strip(), 'x')
+        b.kill_background(held)
+        a.kill_background(other)
+
     def test_flush_after_snapshot_is_removed(self):
         """
         That the MDS survives when a client that had to flush for a snapshot
