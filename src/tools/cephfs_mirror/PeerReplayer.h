@@ -528,6 +528,8 @@ private:
     time_t common_time = 0;
     // this one or the diff base has been asked which files have been replaced
     std::atomic<bool> looked_into_older = false;
+    // The scan has come to its end, and the older snapshot was there all the time.
+    bool scanned = false;
     Snapshot remote_snap; // the newest one there, or 0 if there is none
     BirthTimes birth_times;
     // cephfs_mirror_sync_from_remote at the start of the sync

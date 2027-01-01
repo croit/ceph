@@ -4924,6 +4924,7 @@ int PeerReplayer::ll_do_synchronize(const std::string &dir_root,
       registry->set_failed(r);
     }
   }
+  registry->scanned = r == 0;
 
   if (!local_batch.empty()) {
     file_mirror_pool.sync_file_data(&local_batch,
@@ -5112,6 +5113,7 @@ int PeerReplayer::do_synchronize(const std::string &dir_root, const Snapshot &cu
   std::queue <FileSyncMechanism*> local_batch;
   registry->sync_pool->sync_anyway(syncm, &local_stat, &local_batch);
   registry->wait_for_sync_finish();
+  registry->scanned = true;
 
   if (!local_batch.empty()) {
     file_mirror_pool.sync_file_data(&local_batch,
@@ -5179,6 +5181,7 @@ int PeerReplayer::synchronize(const std::string &dir_root,
   registry->common_info = FHandles::LL_Fhandle_Info::InodeInfo();
   registry->common_snap = {"", 0};
   registry->looked_into_older = false;
+  registry->scanned = false;
   registry->birth_times = BirthTimes();
 
   int sync_r = 0, r = 0;
@@ -5187,7 +5190,9 @@ int PeerReplayer::synchronize(const std::string &dir_root,
 
   // snap sync failed -- bail out!
   if (sync_r < 0) {
-    if (!skip_error || (should_backoff(registry, &r))) {
+    // With skip_error, errors of single files do not matter.  But without the scan, or
+    // with wrong answers, the snapshot would be worth nothing.
+    if (!skip_error || !registry->scanned || should_backoff(registry, &r)) {
       return sync_r;
     }
   }
