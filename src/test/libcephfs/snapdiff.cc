@@ -16,6 +16,7 @@
 #include "include/stat.h"
 #include "include/ceph_assert.h"
 #include "include/object.h"
+#include "include/scope_guard.h"
 #include "include/stringify.h"
 #include <errno.h>
 #include <fcntl.h>
@@ -1947,6 +1948,7 @@ TEST(LibCephFS, SnapDiffSplitDirectory)
   std::set<string> names;
   int r, calls = 0;
   alarm(120); // if it goes on for ever, that is inside of the call
+  auto alarm_off = make_scope_guard([] { alarm(0); });
   while ((r = ceph_readdir_snapdiff(&info, &entry)) > 0) {
     if (entry.dir_entry.d_name[0] != '.')
       names.insert(entry.dir_entry.d_name);
@@ -1955,7 +1957,6 @@ TEST(LibCephFS, SnapDiffSplitDirectory)
       ASSERT_EQ(0, split("800000/1", 2));
     }
   }
-  alarm(0);
   ASSERT_EQ(0, r);
   ASSERT_EQ(files, (int)names.size());
   ASSERT_EQ(0, ceph_close_snapdiff(&info));

@@ -4051,12 +4051,6 @@ TEST(LibCephFS, MtimeOfDirAfterCreate) {
   ceph_shutdown(cmount);
 }
 
-/*
- * A file with hard links has the snapshots of all directories, and only those of its
- * own directory when the links are gone.  So the client goes back to an older list
- * of snapshots, while it still has changes for one of the newer ones.  That happens
- * if others take snapshots elsewhere at the same time.
- */
 // A lookup below a file must fail, and must not leave anything behind.
 TEST(LibCephFS, LookupBelowFile) {
   struct ceph_mount_info *cmount;
@@ -4098,6 +4092,288 @@ TEST(LibCephFS, LookupBelowFile) {
   ceph_shutdown(cmount);
 }
 
+// "." is not a part of the path here: the kernel looks up a file by its number like this,
+// for its NFS server.
+TEST(LibCephFS, LookupDotInFile) {
+  struct ceph_mount_info *cmount;
+  ASSERT_EQ(0, ceph_create(&cmount, NULL));
+  ASSERT_EQ(0, ceph_conf_read_file(cmount, NULL));
+  ASSERT_EQ(0, ceph_conf_parse_env(cmount, NULL));
+  ASSERT_EQ(0, ceph_mount(cmount, NULL));
+
+  std::string file = "/lookup_dot_in_file_" + std::to_string(getpid());
+  // executable, so that root gets as far as the lookup
+  int fd = ceph_open(cmount, file.c_str(), O_CREAT|O_WRONLY, 0755);
+  ASSERT_LE(0, fd);
+  ASSERT_EQ(0, ceph_close(cmount, fd));
+
+  struct ceph_statx stx;
+  Inode *in, *same;
+  UserPerm *perms = ceph_mount_perms(cmount);
+  ASSERT_EQ(0, ceph_ll_walk(cmount, file.c_str(), &in, &stx, CEPH_STATX_INO, 0, perms));
+  ASSERT_EQ(0, ceph_ll_lookup(cmount, in, ".", &same, &stx, CEPH_STATX_INO, 0, perms));
+  ASSERT_EQ(in, same);
+  ceph_ll_put(cmount, same);
+  ceph_ll_put(cmount, in);
+  ASSERT_EQ(-CEPHFS_ENOTDIR, ceph_statx(cmount, (file + "/.").c_str(), &stx, 0, 0));
+
+  ASSERT_EQ(0, ceph_unlink(cmount, file.c_str()));
+  ceph_shutdown(cmount);
+}
+
+// An error must come back to the caller, and not be the reason to try it again for ever.
+TEST(LibCephFS, MkdirsBelowFile) {
+  struct ceph_mount_info *cmount;
+  ASSERT_EQ(0, ceph_create(&cmount, NULL));
+  ASSERT_EQ(0, ceph_conf_read_file(cmount, NULL));
+  ASSERT_EQ(0, ceph_conf_parse_env(cmount, NULL));
+  ASSERT_EQ(0, ceph_mount(cmount, NULL));
+
+  std::string top = "/mkdirs_below_file_" + std::to_string(getpid());
+  ASSERT_EQ(0, ceph_mkdirs(cmount, (top + "/a/b").c_str(), 0755));
+  std::string file = top + "/file";
+  int fd = ceph_open(cmount, file.c_str(), O_CREAT|O_WRONLY, 0644);
+  ASSERT_LE(0, fd);
+  ASSERT_EQ(0, ceph_close(cmount, fd));
+#ifndef _WIN32
+  alarm(60);
+#endif
+  EXPECT_EQ(-CEPHFS_ENOTDIR, ceph_mkdirs(cmount, (file + "/x/y").c_str(), 0755));
+#ifndef _WIN32
+  alarm(0);
+#endif
+
+  ASSERT_EQ(0, ceph_unlink(cmount, file.c_str()));
+  ASSERT_EQ(0, ceph_rmdir(cmount, (top + "/a/b").c_str()));
+  ASSERT_EQ(0, ceph_rmdir(cmount, (top + "/a").c_str()));
+  ASSERT_EQ(0, ceph_rmdir(cmount, top.c_str()));
+  ceph_shutdown(cmount);
+}
+
+// With client_avoid_redundant_lookups, the client does not look up a name before it is
+// created or removed.  That must not change the results, also if another client has
+// changed the names.
+TEST(LibCephFS, AvoidRedundantLookups) {
+  std::vector<std::vector<int>> results;
+  for (auto option : {"false", "true"}) {
+    struct ceph_mount_info *cmount, *other;
+    for (auto m : {&cmount, &other}) {
+      ASSERT_EQ(0, ceph_create(m, NULL));
+      ASSERT_EQ(0, ceph_conf_read_file(*m, NULL));
+      ASSERT_EQ(0, ceph_conf_parse_env(*m, NULL));
+      ASSERT_EQ(0, ceph_conf_set(*m, "client_avoid_redundant_lookups", option));
+      ASSERT_EQ(0, ceph_mount(*m, NULL));
+    }
+    std::string top = "/avoid_redundant_lookups_" + std::to_string(getpid()) + option;
+    auto create = [&](const std::string& name) {
+      int fd = ceph_open(other, (top + "/" + name).c_str(), O_CREAT|O_WRONLY, 0644);
+      ceph_assert(fd >= 0);
+      ceph_assert(ceph_write(other, fd, "data", 4, 0) == 4);
+      ceph_close(other, fd);
+    };
+    auto mkdir = [&](const std::string& name) {
+      ceph_assert(ceph_mkdir(other, (top + "/" + name).c_str(), 0755) == 0);
+    };
+    ASSERT_EQ(0, ceph_mkdir(other, top.c_str(), 0755));
+    mkdir("dir");
+    for (auto name : {"file", "dir/file", "now_dir", "gone"})
+      create(name);
+    mkdir("now_file");
+
+    struct ceph_statx stx;
+    Inode *dir, *in;
+    Fh *fh;
+    UserPerm *perms = ceph_mount_perms(cmount);
+    ASSERT_EQ(0, ceph_ll_walk(cmount, top.c_str(), &dir, &stx, CEPH_STATX_INO, 0, perms));
+    std::vector<int> r;
+    auto ll_mkdir = [&](const char *name) {
+      r.push_back(ceph_ll_mkdir(cmount, dir, name, 0755, &in, &stx, CEPH_STATX_INO, 0, perms));
+      if (r.back() == 0)
+	ceph_ll_put(cmount, in);
+    };
+    auto ll_symlink = [&](const char *name) {
+      r.push_back(ceph_ll_symlink(cmount, dir, name, "x", &in, &stx, CEPH_STATX_INO, 0, perms));
+      if (r.back() == 0)
+	ceph_ll_put(cmount, in);
+    };
+    auto ll_create = [&](const char *name, int flags) {
+      r.push_back(ceph_ll_create(cmount, dir, name, 0644, O_CREAT|O_RDWR|flags, &in, &fh,
+				 &stx, CEPH_STATX_SIZE, 0, perms));
+      if (r.back() == 0) {
+	r.push_back(stx.stx_size);
+	ceph_assert(ceph_ll_close(cmount, fh) == 0);
+	ceph_ll_put(cmount, in);
+      }
+    };
+    // names that this client has not seen yet
+    ll_create("file", O_EXCL);
+    ll_create("file", 0);
+    ll_create("dir", 0);
+    ll_mkdir("dir");
+    ll_mkdir("file");
+    ll_symlink("file");
+    for (auto name : {"none", "dir"}) {
+      r.push_back(ceph_ll_unlink(cmount, dir, name, perms));
+      r.push_back(ceph_ll_rmdir(cmount, dir, name, perms));
+    }
+    // names that it knows, but another client changes them
+    for (auto name : {"now_dir", "now_file", "gone"})
+      ASSERT_EQ(0, ceph_statx(cmount, (top + "/" + name).c_str(), &stx, CEPH_STATX_INO, 0));
+    ASSERT_EQ(0, ceph_unlink(other, (top + "/now_dir").c_str()));
+    mkdir("now_dir");
+    ASSERT_EQ(0, ceph_rmdir(other, (top + "/now_file").c_str()));
+    create("now_file");
+    ASSERT_EQ(0, ceph_unlink(other, (top + "/gone").c_str()));
+    r.push_back(ceph_ll_unlink(cmount, dir, "now_dir", perms));
+    r.push_back(ceph_ll_rmdir(cmount, dir, "now_file", perms));
+    r.push_back(ceph_ll_unlink(cmount, dir, "gone", perms));
+    ll_create("gone", O_EXCL);
+    ll_mkdir("new_dir");
+    ll_symlink("new_link");
+    for (auto name : {"gone", "new_link", "now_file", "file"})
+      r.push_back(ceph_ll_unlink(cmount, dir, name, perms));
+    for (auto name : {"new_dir", "now_dir"})
+      r.push_back(ceph_ll_rmdir(cmount, dir, name, perms));
+    ceph_ll_put(cmount, dir);
+    results.push_back(r);
+
+    ASSERT_EQ(0, ceph_unlink(other, (top + "/dir/file").c_str()));
+    ASSERT_EQ(0, ceph_rmdir(other, (top + "/dir").c_str()));
+    ASSERT_EQ(0, ceph_rmdir(other, top.c_str()));
+    ceph_shutdown(cmount);
+    ceph_shutdown(other);
+  }
+  ASSERT_EQ(-CEPHFS_EEXIST, results[0][0]);
+  ASSERT_EQ(results[0], results[1]);
+}
+
+// The OSDs return zeros for the data of a snapshot that has been removed.  So nobody must
+// open a file there, also if the client still knows everything that it needs for it.
+TEST(LibCephFS, OpenInRemovedSnapshot) {
+  struct ceph_mount_info *reader, *other;
+  for (auto cmount : {&reader, &other}) {
+    ASSERT_EQ(0, ceph_create(cmount, NULL));
+    ASSERT_EQ(0, ceph_conf_read_file(*cmount, NULL));
+    ASSERT_EQ(0, ceph_conf_parse_env(*cmount, NULL));
+    ASSERT_EQ(0, ceph_mount(*cmount, NULL));
+  }
+
+  std::string top = "/open_in_removed_snapshot_" + std::to_string(getpid());
+  std::string sub = top + "/sub", file = sub + "/file";
+  ASSERT_EQ(0, ceph_mkdirs(other, sub.c_str(), 0755));
+  int fd = ceph_open(other, file.c_str(), O_CREAT|O_WRONLY, 0644);
+  ASSERT_LE(0, fd);
+  ASSERT_EQ(4, ceph_write(other, fd, "data", 4, 0));
+  ASSERT_EQ(0, ceph_close(other, fd));
+  ASSERT_EQ(0, ceph_mksnap(other, top.c_str(), "snap", 0777, nullptr, 0));
+
+  struct ceph_statx stx;
+  Inode *in;
+  UserPerm *perms = ceph_mount_perms(reader);
+  ASSERT_EQ(0, ceph_ll_walk(reader, (top + "/.snap/snap/sub/file").c_str(), &in, &stx,
+			    CEPH_STATX_ALL_STATS, 0, perms));
+  for (int i = 0; i < 2; i++) {
+    Fh *fh;
+    char buf[10];
+    ASSERT_EQ(0, ceph_ll_open(reader, in, O_RDONLY, &fh, perms));
+    ASSERT_EQ(4, ceph_ll_read(reader, fh, 0, sizeof(buf), buf));
+    ASSERT_EQ(0, memcmp(buf, "data", 4));
+    ASSERT_EQ(0, ceph_ll_close(reader, fh));
+  }
+
+  ASSERT_EQ(0, ceph_rmsnap(other, top.c_str(), "snap"));
+  // with the answer to this, the reader has heard of it
+  ASSERT_EQ(0, ceph_mkdir(reader, (top + "/new").c_str(), 0755));
+  Fh *fh = (Fh *)&stx; // must not be used when this has failed
+  ASSERT_EQ(-CEPHFS_ENOENT, ceph_ll_open(reader, in, O_RDONLY, &fh, perms));
+  ceph_ll_put(reader, in);
+
+  ASSERT_EQ(0, ceph_unlink(other, file.c_str()));
+  for (auto& dir : {sub, top + "/new", top}) {
+    ASSERT_EQ(0, ceph_rmdir(other, dir.c_str()));
+  }
+  ceph_shutdown(reader);
+  ceph_shutdown(other);
+}
+
+// An NFS server looks up inodes by their number after a restart, also in snapshots.  It
+// must get what the snapshot has, or an error, but never the live files.
+TEST(LibCephFS, SnapshotByNumber) {
+  struct ceph_mount_info *writer, *server;
+  for (auto cmount : {&writer, &server}) {
+    ASSERT_EQ(0, ceph_create(cmount, NULL));
+    ASSERT_EQ(0, ceph_conf_read_file(*cmount, NULL));
+    ASSERT_EQ(0, ceph_conf_parse_env(*cmount, NULL));
+    ASSERT_EQ(0, ceph_mount(*cmount, NULL));
+  }
+
+  std::string top = "/snapshot_by_number_" + std::to_string(getpid());
+  std::string sub = top + "/sub", file = sub + "/file";
+  ASSERT_EQ(0, ceph_mkdirs(writer, sub.c_str(), 0755));
+  int fd = ceph_open(writer, file.c_str(), O_CREAT|O_RDWR, 0644);
+  ASSERT_LE(0, fd);
+  ASSERT_EQ(4, ceph_write(writer, fd, "data", 4, 0));
+  ASSERT_EQ(0, ceph_fsync(writer, fd, 0));
+  ASSERT_EQ(0, ceph_mksnap(writer, top.c_str(), "snap", 0777, nullptr, 0));
+  struct snap_info info;
+  ASSERT_EQ(0, ceph_get_snap_info(writer, (top + "/.snap/snap").c_str(), &info));
+  struct ceph_statx stx;
+  ASSERT_EQ(0, ceph_statx(writer, sub.c_str(), &stx, CEPH_STATX_INO, 0));
+  vinodeno_t dir_vino(stx.stx_ino, info.id);
+  ASSERT_EQ(0, ceph_statx(writer, file.c_str(), &stx, CEPH_STATX_INO, 0));
+  vinodeno_t file_vino(stx.stx_ino, info.id);
+
+  // The writer still has the file open, and has not changed it since.  It may keep what
+  // it writes for itself, so the server could not read the file.
+  Inode *in;
+  Fh *fh;
+  char buf[10];
+  UserPerm *perms = ceph_mount_perms(server);
+  ASSERT_EQ(0, ceph_ll_lookup_vino(server, file_vino, &in));
+  ASSERT_EQ(0, ceph_ll_open(server, in, O_RDONLY, &fh, perms));
+#ifndef _WIN32
+  alarm(60);
+#endif
+  EXPECT_EQ(4, ceph_ll_read(server, fh, 0, sizeof(buf), buf));
+#ifndef _WIN32
+  alarm(0);
+#endif
+  EXPECT_EQ(0, memcmp(buf, "data", 4));
+  ASSERT_EQ(0, ceph_ll_close(server, fh));
+  ceph_ll_put(server, in);
+
+  // There is no way to ask the MDS for names in a directory that has no path.
+  ASSERT_EQ(4, ceph_write(writer, fd, "live", 4, 0));
+  ASSERT_EQ(0, ceph_close(writer, fd));
+  ASSERT_EQ(0, ceph_ll_lookup_vino(server, dir_vino, &in));
+  Inode *child;
+  ASSERT_EQ(-CEPHFS_ESTALE, ceph_ll_lookup(server, in, "file", &child, &stx,
+					   CEPH_STATX_INO, 0, perms));
+  struct ceph_dir_result *dirp;
+  ASSERT_EQ(0, ceph_ll_opendir(server, in, &dirp, perms));
+  struct dirent de;
+  int r;
+  while ((r = ceph_readdir_r(server, dirp, &de)) > 0) {
+    ASSERT_EQ('.', de.d_name[0]) << de.d_name;
+  }
+  ASSERT_EQ(-CEPHFS_ESTALE, r);
+  ASSERT_EQ(0, ceph_ll_releasedir(server, dirp));
+  ceph_ll_put(server, in);
+
+  ASSERT_EQ(0, ceph_rmsnap(writer, top.c_str(), "snap"));
+  ASSERT_EQ(0, ceph_unlink(writer, file.c_str()));
+  ASSERT_EQ(0, ceph_rmdir(writer, sub.c_str()));
+  ASSERT_EQ(0, ceph_rmdir(writer, top.c_str()));
+  ceph_shutdown(writer);
+  ceph_shutdown(server);
+}
+
+/*
+ * A file with hard links has the snapshots of all directories, and only those of its
+ * own directory when the links are gone.  So the client goes back to an older list
+ * of snapshots, while it still has changes for one of the newer ones.  That happens
+ * if others take snapshots elsewhere at the same time.
+ */
 TEST(LibCephFS, SnapAfterHardLinkIsGone) {
   auto run = [](const std::string& top) {
     struct ceph_mount_info *writer, *other;
