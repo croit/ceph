@@ -609,5 +609,7 @@ options:
   default: false
   services:
   - mds_client
+  flags:
+  - startup
   see_also:
   - client_enable_readdir_cache
