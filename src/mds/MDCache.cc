@@ -6552,7 +6552,12 @@ void MDCache::start_files_to_recover()
   for (CInode *in : rejoin_check_q) {
     if (in->filelock.get_state() == LOCK_XLOCKSNAP)
       mds->locker->issue_caps(in);
-    mds->locker->check_inode_max_size(in);
+    if (in->state_test(CInode::STATE_NEEDSRECOVER)) {
+      // A client that was writing has been evicted since identify_files_to_recover().
+      mds->locker->try_eval(in, CEPH_CAP_LOCKS);
+    } else {
+      mds->locker->check_inode_max_size(in);
+    }
     if (!(++count % mds->heartbeat_reset_grace()))
       mds->heartbeat_reset();
   }

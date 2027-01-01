@@ -4846,7 +4846,15 @@ void Locker::remove_client_cap(CInode *in, Capability *cap, bool kill)
   } else {
     request_inode_file_caps(in);
   }
-  
+
+  if (!mds->is_clientreplay() && !mds->is_active() && !mds->is_stopping()) {
+    // A client that has reconnected can be evicted while the MDS is still recovering.
+    // The rejoin is going to choose the states of the locks from the caps that are
+    // there then, and some files are waiting for their recovery with a special state.
+    // Do not change the locks before, see MDCache::start_files_to_recover().
+    return;
+  }
+
   try_eval(in, CEPH_CAP_LOCKS);
 }
 
