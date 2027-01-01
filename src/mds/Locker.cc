@@ -806,6 +806,11 @@ void Locker::handle_locks_for_early_reply(MutationImpl *mut)
       need_issue.insert(static_cast<CInode*>(lock->get_parent()));
   }
 
+  // The locks of a lock cache are not in mut->locks.  If somebody waits for them, they
+  // get released when the last request that uses the lock cache is safe.
+  if (!nudged && mut->lock_cache && mut->lock_cache->invalidating)
+    mds->mdlog->flush();
+
   issue_caps_set(need_issue);
 }
 
