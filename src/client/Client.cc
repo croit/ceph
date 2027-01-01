@@ -2921,6 +2921,17 @@ void Client::handle_client_reply(const MConstRef<MClientReply>& reply)
     // the filesystem change is committed to disk
     // we're done, clean up
     if (request->got_unsafe) {
+      if (int r = reply->get_result(); r < 0) {
+	// The caller has got its answer from an MDS that has failed before this was on
+	// disk.  The next one could not do it any more.
+	lderr(cct) << __func__ << " tid " << tid << " was lost in the failover of mds."
+		   << mds_num << ": " << cpp_strerror(r) << dendl;
+	++lost_changes;
+	if (is_dir_operation(request))
+	  request->inode()->set_async_err(-CEPHFS_EIO);
+	if (request->target)
+	  request->target->set_async_err(-CEPHFS_EIO);
+      }
       request->unsafe_item.remove_myself();
       request->unsafe_dir_item.remove_myself();
       request->unsafe_target_item.remove_myself();
@@ -4771,13 +4782,21 @@ void Client::remove_session_caps(MetaSession *s, int err)
     if (cap->wanted | cap->issued)
       in->flags |= I_CAP_DROPPED;
     remove_cap(cap, false);
-    in->cap_snaps.clear();
+    if (!in->auth_cap) {
+      // This was the MDS that we have to flush them to.  Without a cap snap, its flush
+      // tid must go, too: kick_flushing_caps() looks for both.
+      if (!in->cap_snaps.empty()) {
+	++lost_changes;
+	lderr(cct) << __func__ << " still has cap snaps on " << *in << dendl;
+      }
+      in->cap_snaps.clear();
+      in->flushing_cap_tids.clear();
+    }
     if (dirty_caps) {
       ++lost_changes;
       lderr(cct) << __func__ << " still has dirty|flushing caps on " << *in << dendl;
       if (in->flushing_caps) {
 	num_flushing_caps--;
-	in->flushing_cap_tids.clear();
       }
       in->flushing_caps = 0;
       in->mark_caps_clean();

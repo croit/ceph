@@ -803,6 +803,9 @@ void Inode::mark_caps_dirty(int caps)
 
     lsubdout(client->cct, client, 1) << __func__ << " " << *this << " dirty caps '" << ccap_string(caps)
 	     << "', but no auth cap." << dendl;
+    // nobody is going to flush this change
+    ++client->lost_changes;
+    set_async_err(-CEPHFS_EIO);
     return;
   }
 
