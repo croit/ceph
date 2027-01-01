@@ -7948,6 +7948,7 @@ int Client::mkdirs(const char *relpath, mode_t mode, const UserPerm& perms)
             return rc;
         }
       }
+      return rc;
     } else {
       if (!wdr.target->is_dir()) {
         return -ENOTDIR;
