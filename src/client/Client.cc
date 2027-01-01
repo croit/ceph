@@ -10006,13 +10006,15 @@ int Client::readdir_snapdiff(dir_result_t* d1, snapid_t snap2,
 
   // our callback fills the dirent and sets sr.full=true on first
   // call, and returns -1 the second time around.
+  // Nobody wants attributes here, and with no flags we do not ask for them.  (With
+  // AT_STATX_DONT_SYNC the caller gets what is there, so it would have to be right.)
   int ret = _readdir_r_cb(CEPH_MDS_OP_READDIR_SNAPDIFF,
     d1,
     _readdir_single_dirent_cb,
     fill_snapdiff_cb,
     (void*)&sr,
     0,
-    AT_STATX_DONT_SYNC,
+    0,
     false,
     true);
   if (ret < -1 || (ret == -1 && !sr.full)) {
