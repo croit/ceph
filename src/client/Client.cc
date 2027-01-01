@@ -8070,8 +8070,9 @@ int Client::_getattr(const InodeRef& inref, int mask, const UserPerm& perms, boo
   // wait for the reply.
   const InodeRef in = inref;
 
-  if (!in->has_attrs() && mask != CEPH_CAP_PIN) {
-    // (with just pin, nobody wants to know more than the name and the type)
+  // (with just pin, nobody wants to know more than the name and the type)
+  const bool no_attrs = !in->has_attrs() && mask != CEPH_CAP_PIN;
+  if (no_attrs) {
     mask |= CEPH_STAT_CAP_INODE_ALL;
     force = true;
   }
@@ -8098,18 +8099,17 @@ int Client::_getattr(const InodeRef& inref, int mask, const UserPerm& perms, boo
                   << ", str_path=" << str_path << ", " << cpp_strerror(res)
                   << dendl;
   }
+  if (res == 0 && no_attrs && !in->has_attrs()) {
+    // Without a path the MDS cannot be asked about a snapshot, see _ll_getattr().
+    res = -CEPHFS_ESTALE;
+  }
   ldout(cct, 10) << __func__ << " result=" << res << dendl;
   return res;
 }
 
 int Client::_get_snap_attrs(const InodeRef& in, const UserPerm& perms)
 {
-  if (in->has_attrs())
-    return 0;
-  InodeRef ref = in;
-  int r = _getattr(ref, 0, perms);
-  // Without a path the MDS cannot be asked about a snapshot, see _ll_getattr().
-  return r == 0 && !ref->has_attrs() ? -CEPHFS_ESTALE : r;
+  return in->has_attrs() ? 0 : _getattr(in, 0, perms);
 }
 
 int Client::_getvxattr(
