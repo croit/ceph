@@ -4912,11 +4912,14 @@ int PeerReplayer::ll_do_synchronize(const std::string &dir_root,
   registry->sync_pool->sync_anyway(syncm, &local_stat, &local_batch);
   registry->wait_for_sync_finish();
 
-  if (registry->looked_into_older && !registry->failed && !registry->canceled) {
+  auto older_snap = registry->get_diff_base();
+  if (!older_snap && registry->looked_into_older) {
+    older_snap = registry->common_snap;
+  }
+  if (older_snap && !should_backoff(registry, &r)) {
     // Nobody asks the older snapshot any more, so it can go now.  But if that has
     // happened before, or if its name belongs to another one, the answers were wrong.
-    r = check_snapshot(dir_root, registry->get_diff_base().value_or(
-                                     registry->common_snap));
+    r = check_snapshot(dir_root, *older_snap);
     if (r < 0) {
       registry->set_failed(r);
     }
