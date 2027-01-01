@@ -3340,6 +3340,19 @@ void Locker::adjust_cap_wanted(Capability *cap, int wanted, int issue_seq)
 }
 
 /*
+ * Move a lock of the head to SYNC, so that clients flush, but without a rdlock.
+ * A rdlock looks at the lock again when it gets released, and a gather does that
+ * when it is done.  If nobody has to give anything back, there is neither of
+ * them.  Then look at it again a bit later, clients may want to write.
+ */
+void Locker::sync_for_flush(SimpleLock *lock)
+{
+  _rdlock_kick(lock, true);   // ** as_anon, we want SYNC, not XSYN **
+  if (lock->get_state() == LOCK_SYNC && lock->get_parent()->is_auth())
+    mds->queue_waiter(new C_Locker_Eval(this, lock->get_parent(), lock->get_type()));
+}
+
+/*
  * Clients flush for a snapped inode, or tell that they have nothing to flush,
  * when they lose their write caps on the head.  Ask those that still have to.
  * @in is the snapped inode or the head.
@@ -3376,7 +3389,7 @@ SimpleLock *Locker::kick_snapflush(CInode *in)
       continue;
     SimpleLock *lock = head->get_lock(cinode_lock_info[i].lock);
     if (lock->get_state() != LOCK_SYNC)
-      _rdlock_kick(lock, true);   // ** as_anon, we want SYNC, not XSYN **
+      sync_for_flush(lock);
     if (!lock->is_stable() && !unstable)
       unstable = lock;
   }
@@ -3464,7 +3477,7 @@ bool Locker::gather_snapflush(CInode *in, MDSGatherBuilder *gather, int& flushed
       continue;
     SimpleLock *lock = in->get_lock(type);
     if (lock->get_state() != LOCK_SYNC)
-      _rdlock_kick(lock, true);   // ** as_anon, we want SYNC, not XSYN **
+      sync_for_flush(lock);
     if (lock->get_state() == LOCK_SYNC) {
       flushed |= type;
       continue;
@@ -3509,7 +3522,7 @@ void Locker::snapflush_nudge(CInode *in)
     }
   }
   if (hlock) {
-    _rdlock_kick(hlock, true);
+    sync_for_flush(hlock);
   } else {
     // also, requeue, in case of unstable lock
     need_snapflush_inodes.push_back(&in->item_to_flush);

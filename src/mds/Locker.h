@@ -191,6 +191,7 @@ public:
 
   std::set<client_t> get_late_revoking_clients(double timeout) const;
 
+  void sync_for_flush(SimpleLock *lock);
   SimpleLock *kick_snapflush(CInode *in);
   void kick_snapflushes(CDir *dir, bool subtree);
   bool is_snapflushed(CInode *in) const;
