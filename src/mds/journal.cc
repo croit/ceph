@@ -607,6 +607,8 @@ void EMetaBlob::fullbit::generate_test_instances(std::list<EMetaBlob::fullbit*>&
 
 void EMetaBlob::fullbit::update_inode(MDSRank *mds, CInode *in)
 {
+  if (in->get_inode()->version > 0)
+    in->note_new_version(*inode);
   in->reset_inode(std::move(inode));
   in->reset_xattrs(std::move(xattrs));
   if (in->is_dir()) {

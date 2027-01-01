@@ -3154,8 +3154,10 @@ bool Locker::check_inode_max_size(CInode *in, bool force_wrlock,
     new_mtime = std::max(new_mtime, latest->mtime);
     // This comes from the recovery of the file, which finds the time of the last
     // write.  If somebody has set another time after that write, it has to stay.
+    // The ctime alone does not tell that: another client can have changed the mode or
+    // the owner after a write that the MDS has never heard of.
     if (latest->size == new_size && latest->time_warp_seq > 0 &&
-	new_mtime <= latest->ctime)
+	new_mtime <= in->get_writes_known_until())
       new_mtime = latest->mtime;
     if (latest->size == new_size && latest->mtime == new_mtime)
       update_size = false;

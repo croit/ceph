@@ -510,6 +510,12 @@ class CInode : public MDSCacheObject, public InodeStoreBase, public Counter<CIno
 
   void pop_and_dirty_projected_inode(LogSegment *ls, const MutationRef& mut);
 
+  // The MDS knows all writes to this file up to that time.  So if the mtime is older
+  // than the last of them, somebody has set it, for example with utimes(), and it is
+  // right.
+  utime_t get_writes_known_until() const;
+  void note_new_version(const mempool_inode& next);
+
   version_t get_projected_version() const {
     if (projected_nodes.empty())
       return get_inode()->version;
@@ -1069,6 +1075,7 @@ class CInode : public MDSCacheObject, public InodeStoreBase, public Counter<CIno
   mempool::mds_co::compact_set<snapid_t> dirty_old_rstats;
 
   uint64_t last_journaled = 0;       // log offset for the last time i was journaled
+  utime_t writes_known_until;        // see get_writes_known_until(), 0 = not changed yet
   //loff_t last_open_journaled;  // log offset for the last journaled EOpen
   utime_t last_dirstat_prop;
 

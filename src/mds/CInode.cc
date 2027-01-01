@@ -479,6 +479,39 @@ CInode::projected_inode CInode::project_inode(const MutationRef& mut,
   return projected_inode(std::move(pi), std::move(px), ps);
 }
 
+// see CInode::get_writes_known_until()
+static void update_writes_known(utime_t& known_until, const CInode::mempool_inode& before,
+				const CInode::mempool_inode& after)
+{
+  // Without a range nobody can write, and who had one has told us everything.  If this is
+  // the first version that we have seen, we have to believe its ctime.
+  if (before.client_ranges.empty() || known_until == utime_t())
+    known_until = before.ctime;
+  // All clients have to flush before somebody can set the mtime.  A write never makes
+  // it older.  (The time_warp_seq alone does not tell, it also changes with the birth
+  // time.)
+  if (after.mtime < before.mtime ||
+      (after.mtime != before.mtime && after.time_warp_seq != before.time_warp_seq))
+    known_until = after.ctime;
+}
+
+void CInode::note_new_version(const mempool_inode& next)
+{
+  update_writes_known(writes_known_until, *get_inode(), next);
+}
+
+utime_t CInode::get_writes_known_until() const
+{
+  utime_t known_until = writes_known_until;
+  const mempool_inode *before = get_inode().get();
+  for (const auto& p : projected_nodes) {
+    update_writes_known(known_until, *before, *p.inode);
+    before = p.inode.get();
+  }
+  // The ctime can go back if the clocks of the clients are not the same.
+  return known_until == utime_t() ? before->ctime : std::min(known_until, before->ctime);
+}
+
 void CInode::pop_and_dirty_projected_inode(LogSegment *ls, const MutationRef& mut)
 {
   ceph_assert(!projected_nodes.empty());
@@ -494,6 +527,7 @@ void CInode::pop_and_dirty_projected_inode(LogSegment *ls, const MutationRef& mu
 		     (get_inode()->export_ephemeral_distributed_pin !=
 		      front.inode->export_ephemeral_distributed_pin);
 
+  note_new_version(*front.inode);
   reset_inode(std::move(front.inode));
   if (front.xattrs != get_xattrs())
     reset_xattrs(std::move(front.xattrs));
@@ -4563,6 +4597,7 @@ void CInode::decode_import(bufferlist::const_iterator& p,
   DECODE_START(5, p);
 
   _decode_base(p);
+  writes_known_until = utime_t(); // maybe we had this inode before
 
   {
     unsigned s;
