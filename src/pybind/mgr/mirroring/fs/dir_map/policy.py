@@ -317,17 +317,28 @@ class Policy:
     def shuffle(self, dirs_per_instance, include_stalled_dirs):
         log.debug(f'directories per instance: {dirs_per_instance}')
         shuffle_dirs = []
-        for instance_id, dir_paths in self.instance_to_dir_map.items():
+        # Not all instances can have the same number, so this many may keep one more.
+        nr_live = len(self.instance_to_dir_map) - len(self.dead_instances)
+        one_more = len(self.dir_states) - dirs_per_instance * nr_live
+        for instance_id, dir_paths in sorted(self.instance_to_dir_map.items(), reverse=True,
+                                             key=lambda item: len(item[1])):
             cut_off = len(dir_paths) - dirs_per_instance
-            if cut_off > 0:
-                for dir_path in dir_paths:
-                    if cut_off == 0:
-                        break
-                    if self.is_shuffling(dir_path):
-                        cut_off -= 1
-                    elif self.can_shuffle_dir(dir_path):
-                        cut_off -= 1
-                        shuffle_dirs.append(dir_path)
+            cut_off -= sum(1 for dir_path in dir_paths if self.is_shuffling(dir_path))
+            if cut_off > 0 and one_more > 0:
+                cut_off -= 1
+                one_more -= 1
+            # The next daemon has to start the sync of a directory again. So take those
+            # that came last. If one of them must not move yet, it goes with the next
+            # rebalance, and no other one goes in its place.
+            for dir_path in sorted(dir_paths, reverse=True,
+                                   key=lambda d: self.dir_states[d].mapped_time or 0):
+                if cut_off <= 0:
+                    break
+                if self.is_shuffling(dir_path):
+                    continue
+                cut_off -= 1
+                if self.can_shuffle_dir(dir_path):
+                    shuffle_dirs.append(dir_path)
         if include_stalled_dirs:
             for dir_path, dir_state in self.dir_states.items():
                 if dir_state.stalled:
@@ -472,7 +483,7 @@ class Policy:
                 self.global_dir_balancer.unregister_mapping(self.fs_name, dir_path)
                 self.global_dir_balancer.register_mapping(self.fs_name, dir_path, daemon_id)
 
-    def add_instances(self, instances, initial_update=False):
+    def add_instances(self, instances, initial_update=False, shuffle=True):
         log.debug(f'adding instances: {instances} initial_update {initial_update}')
         with self.lock:
             if initial_update:
@@ -499,6 +510,8 @@ class Policy:
                 shuffle_dirs_ss = self.shuffle(dirs_per_instance, include_stalled_dirs)
                 if include_stalled_dirs:
                     return shuffle_dirs_ss
+                if not shuffle:
+                    return []
                 for dir_path in shuffle_dirs_ss:
                     dir_state = self.dir_states[dir_path]
                     if self.set_state(dir_state, State.SHUFFLING):

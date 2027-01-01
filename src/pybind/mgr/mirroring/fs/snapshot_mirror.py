@@ -33,6 +33,9 @@ log = logging.getLogger(__name__)
 CEPHFS_IMAGE_POLICY_UPDATE_THROTTLE_INTERVAL = 1
 
 class FSPolicy:
+    # seconds to wait before directories move to another instance, if nothing forces that
+    REBALANCE_DELAY = 60
+
     class InstanceListener(InstanceWatcher.Listener):
         def __init__(self, fspolicy):
             self.fspolicy = fspolicy
@@ -82,22 +85,23 @@ class FSPolicy:
         self.rebalance_at = time.time() + delay
         log.info(f'scheduling deferred rebalance in {delay:.1f}s')
 
-    def _maybe_schedule_rebalance(self, just_shuffled=False):
+    def _maybe_schedule_rebalance(self, just_shuffled=False, min_delay=0):
         """Arm deferred rebalance if the map is still uneven.
 
         Re-arm rules (avoid infinite / tight loops):
         - Balanced (max-min <= 1): clear any pending deadline.
         - Still throttled: wait throttle_remaining() so we align with mapped_time.
+        - min_delay: wait at least that long.
         - Just scheduled SHUFFLING dirs, or some are still in flight: counts stay
           uneven until UNMAP; recheck shortly so we can stop once transitions
           finish.
         - Idle, unthrottled, shuffle picked nothing: do NOT spin every 1s --
-          wait for the next instance add/remove.
+          process_updates() tries it again after REBALANCE_DELAY.
         """
         if self.stopping.is_set() or not self.policy.needs_rebalance():
             self._clear_rebalance_at()
             return
-        remaining = self.policy.throttle_remaining()
+        remaining = max(self.policy.throttle_remaining(), min_delay)
         if remaining > 0:
             self._schedule_rebalance_at(remaining)
         elif just_shuffled or self.policy.is_busy():
@@ -106,7 +110,7 @@ class FSPolicy:
         else:
             self._clear_rebalance_at()
             log.warning('directory map still uneven but no shuffle candidates '
-                        'and throttle elapsed; waiting for instance change')
+                        'and throttle elapsed; trying again later')
 
     def _handle_rebalance(self):
         """Deferred retry of directory shuffle after throttle allows.
@@ -136,8 +140,9 @@ class FSPolicy:
             self.instance_watcher = InstanceWatcher(self.ioctx, instances,
                                                     self.instance_listener)
             self.schedule_action(list(dir_mapping.keys()))
-            # the last manager may have had a rebalance pending
-            self._maybe_schedule_rebalance()
+            # The last manager may have had a rebalance pending. But wait until we know
+            # which instances are still alive.
+            self._maybe_schedule_rebalance(min_delay=self.REBALANCE_DELAY)
 
     def shutdown(self):
         with self.lock:
@@ -184,16 +189,19 @@ class FSPolicy:
                 if instances_removed:
                     schedules.extend(self.policy.remove_instances(instances_removed))
                 if instance_daemons:
-                    # Least-load shuffle; may be empty if dirs are still throttled
-                    # after a recent failover remap.
-                    schedules.extend(self.policy.add_instances(instance_daemons) or [])
+                    # Only directories that wait for an instance, see below.
+                    schedules.extend(self.policy.add_instances(instance_daemons,
+                                                               shuffle=False) or [])
                 self.schedule_action(schedules)
 
-                # If still uneven (typical: daemon rejoins within the throttle
-                # window after failover), schedule a retry aligned to
-                # mapped_time rather than leaving a permanent imbalance.
-                # timer_task / process_updates() picks this up when due.
-                self._maybe_schedule_rebalance(just_shuffled=bool(schedules))
+                # If the map is uneven now, schedule a rebalance.
+                # timer_task / process_updates() picks this up when due. Do not
+                # hurry: if an instance has joined, it can be a daemon that has
+                # been restarted. Its old instance is still in the map then, and
+                # when we notice that this one is gone, the new one gets its
+                # directories. The syncs of the others can go on.
+                self._maybe_schedule_rebalance(just_shuffled=bool(schedules),
+                                               min_delay=self.REBALANCE_DELAY)
             finally:
                 self.op_tracker.finish_async_op()
 
@@ -298,6 +306,9 @@ class FSPolicy:
                     and time.time() >= self.rebalance_at):
                 self.rebalance_at = None
                 self._handle_rebalance()
+            elif self.rebalance_at is None:
+                # directories may have been added or removed
+                self._maybe_schedule_rebalance(min_delay=self.REBALANCE_DELAY)
             if not self.dir_paths:
                 return
             update_map = {}
