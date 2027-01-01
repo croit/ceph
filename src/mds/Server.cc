@@ -4498,7 +4498,10 @@ void Server::_lookup_snap_ino(MDRequestRef& mdr)
 
   if (in) {
     // The client has no path to ask again.  So let other clients flush what the
-    // snapshot needs, and give it all caps for reading.
+    // snapshot needs, and give it all caps for reading.  With the snapid, the locks go
+    // to SYNC for that.  Otherwise it would be enough that the client may read the live
+    // file, also while it still has changes that it has not flushed.
+    mdr->snapid = vino.snapid;
     MutationImpl::LockOpVec lov;
     lov.add_rdlock(&in->linklock);
     lov.add_rdlock(&in->authlock);
@@ -4508,7 +4511,6 @@ void Server::_lookup_snap_ino(MDRequestRef& mdr)
       return;
 
     dout(10) << "reply to lookup_snap_ino " << *in << dendl;
-    mdr->snapid = vino.snapid;
     mdr->tracei = in;
     respond_to_request(mdr, 0);
     return;
