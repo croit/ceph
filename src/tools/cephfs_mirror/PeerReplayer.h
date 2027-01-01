@@ -955,9 +955,9 @@ private:
                                                  const Snapshot &current,
                                                  boost::optional<Snapshot> prev,
                                                  DirRegistry *registry);
-  void ll_open_common_snapshot(const std::string &dir_root,
-                               const std::string &cur_path,
-                               const Snapshot &current, DirRegistry *registry);
+  int ll_open_common_snapshot(const std::string &dir_root,
+                              const std::string &cur_path,
+                              const Snapshot &current, DirRegistry *registry);
 
   int do_synchronize(const std::string &dir_root, const Snapshot &current,
                      boost::optional<Snapshot> prev);

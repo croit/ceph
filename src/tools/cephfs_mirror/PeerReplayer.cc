@@ -2919,7 +2919,10 @@ int PeerReplayer::ll_pre_sync_check_and_open_registry_inodes(
   registry->remotediff_fh.ll_info.r_info.gap = false;
 
   if (registry->snapdiff_fh.ll_info.p_info.inode == nullptr) {
-    ll_open_common_snapshot(dir_root, cur_path, current, registry);
+    r = ll_open_common_snapshot(dir_root, cur_path, current, registry);
+    if (r < 0) {
+      return r;
+    }
   }
   registry->birth_times = get_birth_times(dir_root, registry->remote_snap);
   return 0;
@@ -2930,14 +2933,17 @@ int PeerReplayer::ll_pre_sync_check_and_open_registry_inodes(
 // files are compared by size and mtime.  The newest snapshot that both sides have
 // tells which of them have been replaced by others since then, see
 // SyncMechanism::ll_may_be_replaced_file().  Without it, the sync works like rsync.
-void PeerReplayer::ll_open_common_snapshot(const std::string &dir_root,
-                                           const std::string &cur_path,
-                                           const Snapshot &current,
-                                           DirRegistry *registry) {
+int PeerReplayer::ll_open_common_snapshot(const std::string &dir_root,
+                                          const std::string &cur_path,
+                                          const Snapshot &current,
+                                          DirRegistry *registry) {
   std::map<uint64_t, std::string> local_snaps, remote_snaps;
-  if (build_snap_map(dir_root, &local_snaps) < 0 ||
-      build_snap_map(dir_root, &remote_snaps, true) < 0) {
-    return;
+  int r = build_snap_map(dir_root, &local_snaps);
+  if (r == 0) {
+    r = build_snap_map(dir_root, &remote_snaps, true);
+  }
+  if (r < 0) {
+    return r;
   }
   for (auto it = remote_snaps.rbegin(); it != remote_snaps.rend(); ++it) {
     auto local = local_snaps.find(it->first);
@@ -2950,15 +2956,18 @@ void PeerReplayer::ll_open_common_snapshot(const std::string &dir_root,
     info.gap = true;
     struct ceph_statx stx;
     char btime[64] = {0};
-    int r = ll_open_inode(m_local_mount, info, stx, 0, m_local_perms);
+    r = ll_open_inode(m_local_mount, info, stx, 0, m_local_perms);
     if (r == 0) {
       r = ceph_ll_getxattr(m_local_mount, info.inode.get(), "ceph.snap.btime",
                            btime, sizeof(btime) - 1, m_local_perms);
     }
+    if (r == -ENOENT) {
+      continue; // it has been deleted just now
+    }
     if (r < 0) {
       derr << ": failed to open snapshot=" << local->second << " of dir_root="
            << dir_root << ": " << cpp_strerror(r) << dendl;
-      continue;
+      return r;
     }
     info.parent = std::make_shared<AncestorsLink>(info.parent, info.inode);
     info.path = "";
@@ -2969,8 +2978,9 @@ void PeerReplayer::ll_open_common_snapshot(const std::string &dir_root,
     registry->common_time = strtoll(btime, nullptr, 10) - 3600;
     dout(5) << ": dir_root=" << dir_root << ", newest common snapshot="
             << local->second << ", taken at " << btime << dendl;
-    return;
+    return 0;
   }
+  return 0;
 }
 
 int PeerReplayer::pre_sync_check_and_open_handles(
