@@ -8185,16 +8185,17 @@ bool Client::make_absolute_path_string(const InodeRef& in, std::string& path)
   return true;
 }
 
-// mds_check_access() looks at the path only if one of our caps is for a path.  If there
-// is none, the check also works for an inode whose path is unknown: all inodes in a
-// snapshot, and those whose dentry has been trimmed.  False: only the MDS can tell.
+// mds_check_access() looks at the path only if one of our caps is for a path.  If all of
+// them are for everybody and everything in this file system, the check also works for an
+// inode whose path is unknown: all inodes in a snapshot, and those whose dentry has been
+// trimmed.  False: only the MDS can tell.
 bool Client::get_path_for_access_check(const InodeRef& in, std::string& path)
 {
   if (make_absolute_path_string(in, path)) {
     return true;
   }
   for (const auto& auth : cap_auths) {
-    if (!auth.match.path.empty()) {
+    if (!auth.match.is_match_all() || !auth.match.match_fs(mdsmap->get_fs_name())) {
       return false;
     }
   }
