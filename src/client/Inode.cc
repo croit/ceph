@@ -408,6 +408,16 @@ Dir *Inode::open_dir()
   return dir;
 }
 
+bool Inode::is_lost_in_snapshot() const
+{
+  for (const Inode *in = this; in->snapid <= CEPH_MAXSNAP; ) {
+    if (in->dentries.empty())
+      return true;
+    in = in->dentries.front()->dir->parent_inode;
+  }
+  return false;
+}
+
 bool Inode::check_mode(const UserPerm& perms, unsigned want)
 {
   if (uid == perms.uid()) {

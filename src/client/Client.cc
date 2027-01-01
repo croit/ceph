@@ -7494,6 +7494,9 @@ void Client::renew_caps(MetaSession *session)
 int Client::_do_lookup(const InodeRef& dir, const string& name, int mask,
 		       InodeRef *target, const UserPerm& perms)
 {
+  if (dir->is_lost_in_snapshot())
+    return -CEPHFS_ESTALE;
+
   int op = dir->snapid == CEPH_SNAPDIR ? CEPH_MDS_OP_LOOKUPSNAP : CEPH_MDS_OP_LOOKUP;
   MetaRequest *req = new MetaRequest(op);
   filepath path;
@@ -9478,6 +9481,9 @@ int Client::_readdir_get_frag(int op, dir_result_t* dirp,
 {
   ceph_assert(dirp);
   ceph_assert(dirp->inode);
+
+  if (dirp->inode->is_lost_in_snapshot())
+    return -CEPHFS_ESTALE;
 
   // get the current frag.
   frag_t fg;

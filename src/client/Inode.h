@@ -218,6 +218,10 @@ struct Inode : RefCountedObject {
   bool has_attrs() const {
     return snapid == CEPH_NOSNAP || snapid == CEPH_SNAPDIR || version > 0;
   }
+  // A request names an inode in a snapshot by its path.  There is none if somebody has
+  // looked it up by its number, e.g. an NFS server after a restart.  With the number, the
+  // MDS would answer for the live inode.
+  bool is_lost_in_snapshot() const;
   int snap_cap_refs = 0;
   xlist<Inode*>::item delay_cap_item, dirty_cap_item, flushing_cap_item;
 
