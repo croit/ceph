@@ -3,6 +3,7 @@ import json
 import errno
 import logging
 import random
+import signal
 import time
 
 from io import StringIO
@@ -1267,6 +1268,243 @@ class TestMirroring(CephFSTestCase):
                                        "client.mirror_remote@ceph", '/d0', snap_name, synced)
                 verify(snap_name)
 
+        self.disable_mirroring(self.primary_fs_name, self.primary_fs_id)
+
+    def test_cephfs_mirror_compare_with_remote_side(self):
+        """ Test that a comparison with the remote side finds a file that was replaced by another
+        one with the same size and mtime, and that snapshots can change their names in a circle.
+        """
+        log.debug('reconfigure client auth caps')
+        self.get_ceph_cmd_result(
+            'auth', 'caps', "client.{0}".format(self.mount_b.client_id),
+                'mds', 'allow rw',
+                'mon', 'allow r',
+                'osd', 'allow rw pool={0}, allow rw pool={1}'.format(
+                    self.backup_fs.get_data_pool_name(),
+                    self.backup_fs.get_data_pool_name()))
+        log.debug(f'mounting filesystem {self.secondary_fs_name}')
+        self.mount_b.umount_wait()
+        self.mount_b.mount_wait(cephfs_name=self.secondary_fs_name)
+
+        self.enable_mirroring(self.primary_fs_name, self.primary_fs_id)
+        self.peer_add(self.primary_fs_name, self.primary_fs_id, "client.mirror_remote@ceph", self.secondary_fs_name)
+        self.mount_a.run_shell_payload("mkdir d0 && cd d0 && echo old > file && touch -d @1000 file")
+        self.add_directory(self.primary_fs_name, self.primary_fs_id, '/d0')
+        self.mount_a.run_shell(["mkdir", "d0/.snap/snap0"])
+        time.sleep(30)
+        self.check_peer_status(self.primary_fs_name, self.primary_fs_id,
+                               "client.mirror_remote@ceph", '/d0', 'snap0', 1)
+
+        self.config_set('client.mirror', 'cephfs_mirror_sync_from_remote', True)
+        self.mount_a.run_shell_payload("cd d0 && echo new > tmp && touch -d @1000 tmp && mv tmp file")
+        self.mount_a.run_shell(["mkdir", "d0/.snap/snap1"])
+        time.sleep(30)
+        self.check_peer_status(self.primary_fs_name, self.primary_fs_id,
+                               "client.mirror_remote@ceph", '/d0', 'snap1', 2)
+        self.assertEqual(self.mount_b.read_file('d0/.snap/snap0/file').strip(), 'old')
+        self.assertEqual(self.mount_b.read_file('d0/.snap/snap1/file').strip(), 'new')
+        self.config_set('client.mirror', 'cephfs_mirror_sync_from_remote', False)
+
+        self.mount_a.run_shell_payload("cd d0/.snap && mv snap0 tmp && mv snap1 snap0 && mv tmp snap1")
+        time.sleep(30)
+        self.assertEqual(self.mount_b.ls('d0/.snap'), ['snap0', 'snap1'])
+        self.assertEqual(self.mount_b.read_file('d0/.snap/snap0/file').strip(), 'new')
+        self.assertEqual(self.mount_b.read_file('d0/.snap/snap1/file').strip(), 'old')
+
+        self.remove_directory(self.primary_fs_name, self.primary_fs_id, '/d0')
+        self.disable_mirroring(self.primary_fs_name, self.primary_fs_id)
+
+    def test_cephfs_mirror_lost_session(self):
+        """ Test that the mirror daemon goes on when an MDS has dropped its session, also if
+        it is not in the blocklist. That is the same as an outage of more than an hour: the
+        entry in the blocklist has expired then.
+        """
+        log.debug('reconfigure client auth caps')
+        self.get_ceph_cmd_result(
+            'auth', 'caps', "client.{0}".format(self.mount_b.client_id),
+                'mds', 'allow rw',
+                'mon', 'allow r',
+                'osd', 'allow rw pool={0}, allow rw pool={1}'.format(
+                    self.backup_fs.get_data_pool_name(),
+                    self.backup_fs.get_data_pool_name()))
+        log.debug(f'mounting filesystem {self.secondary_fs_name}')
+        self.mount_b.umount_wait()
+        self.mount_b.mount_wait(cephfs_name=self.secondary_fs_name)
+
+        self.enable_mirroring(self.primary_fs_name, self.primary_fs_id)
+        self.peer_add(self.primary_fs_name, self.primary_fs_id, "client.mirror_remote@ceph", self.secondary_fs_name)
+        self.mount_a.run_shell(["mkdir", "d0"])
+        self.add_directory(self.primary_fs_name, self.primary_fs_id, '/d0')
+
+        def sync(snap_name, expected_snap_count, delay):
+            self.mount_a.write_file(f'd0/file_{snap_name}', snap_name)
+            self.mount_a.run_shell(["mkdir", f"d0/.snap/{snap_name}"])
+            time.sleep(delay)
+            self.check_peer_status(self.primary_fs_name, self.primary_fs_id,
+                                   "client.mirror_remote@ceph", '/d0', snap_name,
+                                   expected_snap_count)
+            self.verify_snapshot('d0', snap_name)
+
+        def evict(fs, entity_id):
+            sessions = [s for s in fs.rank_asok(['session', 'ls'])
+                        if s['client_metadata'].get('entity_id') == entity_id]
+            self.assertNotEqual(sessions, [])
+            for session in sessions:
+                fs.rank_asok(['session', 'evict', str(session['id'])])
+                addr = session['inst'].split()[1]
+                self.assertFalse(self.mds_cluster.is_addr_blocklisted(addr))
+
+        sync('snap0', 1, 30)
+        self.config_set('mds', 'mds_session_blocklist_on_evict', False)
+        evict(self.backup_fs, 'mirror_remote')
+        sync('snap1', 2, 60)
+        evict(self.fs, 'mirror')
+        # The daemon starts all over for this file system, after 30 seconds
+        # (cephfs_mirror_restart_mirror_on_blocklist_interval).
+        sync('snap2', 1, 90)
+
+        self.remove_directory(self.primary_fs_name, self.primary_fs_id, '/d0')
+        self.disable_mirroring(self.primary_fs_name, self.primary_fs_id)
+
+    def test_cephfs_mirror_restarted_mds(self):
+        """ Test that the mirror daemon keeps its session if an MDS dies during a sync and is
+        started again at once with the same address. The new process does not know the old
+        connection, so the daemon has to start a new one. But the next MDS knows the session.
+        """
+        log.debug('reconfigure client auth caps')
+        self.get_ceph_cmd_result(
+            'auth', 'caps', "client.{0}".format(self.mount_b.client_id),
+                'mds', 'allow rw',
+                'mon', 'allow r',
+                'osd', 'allow rw pool={0}, allow rw pool={1}'.format(
+                    self.backup_fs.get_data_pool_name(),
+                    self.backup_fs.get_data_pool_name()))
+        log.debug(f'mounting filesystem {self.secondary_fs_name}')
+        self.mount_b.umount_wait()
+        self.mount_b.mount_wait(cephfs_name=self.secondary_fs_name)
+
+        # So that the daemon is back before it gets the new MDS map: try again every 0.1
+        # seconds, and let the messages of the monitors come up to 2 seconds later.
+        for option, value in (('ms_initial_backoff', 0.1), ('ms_max_backoff', 0.1),
+                              ('ms_inject_delay_type', 'mon'), ('ms_inject_delay_max', 2),
+                              ('ms_inject_delay_probability', 1)):
+            self.config_set('client', option, value)
+        self.enable_mirroring(self.primary_fs_name, self.primary_fs_id)
+        self.peer_add(self.primary_fs_name, self.primary_fs_id, "client.mirror_remote@ceph", self.secondary_fs_name)
+        self.mount_a.run_shell(["mkdir", "d0"])
+        self.add_directory(self.primary_fs_name, self.primary_fs_id, '/d0')
+
+        def is_syncing():
+            status = self.mirror_daemon_command(f'peer status for fs: {self.primary_fs_name}',
+                                                'fs', 'mirror', 'peer', 'status',
+                                                f'{self.primary_fs_name}@{self.primary_fs_id}',
+                                                self.get_peer_uuid("client.mirror_remote@ceph"))
+            return status['/d0']['state'] == 'syncing'
+
+        def sync(number, restart_mds_of=None):
+            self.mount_a.run_shell_payload(
+                f"mkdir d0/dir{number} && cd d0/dir{number} && " +
+                "for i in {1..3000}; do echo $i > file$i; done")
+            self.mount_a.run_shell(["mkdir", f"d0/.snap/snap{number}"])
+            if restart_mds_of:
+                self.wait_until_true(is_syncing, timeout=60)
+                name = restart_mds_of.get_rank()['name']
+                restart_mds_of.rank_signal(signal.SIGKILL)
+                self.mds_cluster.mds_restart(name)
+                restart_mds_of.wait_for_daemons(timeout=120)
+            time.sleep(60)
+            self.check_peer_status(self.primary_fs_name, self.primary_fs_id,
+                                   "client.mirror_remote@ceph", '/d0', f'snap{number}', number)
+            self.verify_snapshot('d0', f'snap{number}')
+
+        def sessions():
+            return [sorted(s['id'] for s in fs.rank_asok(['session', 'ls'])
+                           if s['client_metadata'].get('entity_id') == entity_id)
+                    for fs, entity_id in ((self.fs, 'mirror'), (self.backup_fs, 'mirror_remote'))]
+
+        sync(1)
+        before = sessions()
+        self.assertNotIn([], before)
+        for number, fs in enumerate((self.backup_fs, self.fs, self.backup_fs), 2):
+            sync(number, fs)
+            self.assertEqual(sessions(), before)
+
+        self.remove_directory(self.primary_fs_name, self.primary_fs_id, '/d0')
+        self.disable_mirroring(self.primary_fs_name, self.primary_fs_id)
+
+    def test_cephfs_mirror_damaged_hard_link(self):
+        """ Test that the mirror daemon does not delete the last good copy of a file if the
+        file system cannot open it any more. The MDS leaves such a hard link out of a listing.
+        """
+        log.debug('reconfigure client auth caps')
+        self.get_ceph_cmd_result(
+            'auth', 'caps', "client.{0}".format(self.mount_b.client_id),
+                'mds', 'allow rw',
+                'mon', 'allow r',
+                'osd', 'allow rw pool={0}, allow rw pool={1}'.format(
+                    self.backup_fs.get_data_pool_name(),
+                    self.backup_fs.get_data_pool_name()))
+        log.debug(f'mounting filesystem {self.secondary_fs_name}')
+        self.mount_b.umount_wait()
+        self.mount_b.mount_wait(cephfs_name=self.secondary_fs_name)
+
+        def restart_mds():
+            self.mount_a.umount_wait()
+            self.fs.rank_asok(['flush', 'journal'])
+            self.fs.fail()
+            self.fs.set_joinable()
+            self.fs.wait_for_daemons()
+            self.mount_a.mount_wait()
+
+        self.mount_a.run_shell(["mkdir", "d0", "d1"])
+        self.mount_a.write_file('d1/file', 'good')
+        self.mount_a.run_shell(["ln", "d1/file", "d0/link"])
+        self.mount_a.run_shell(["touch", "d0/gone"])
+        ino = self.mount_a.path_to_ino('d1/file')
+
+        self.enable_mirroring(self.primary_fs_name, self.primary_fs_id)
+        self.peer_add(self.primary_fs_name, self.primary_fs_id, "client.mirror_remote@ceph", self.secondary_fs_name)
+        self.add_directory(self.primary_fs_name, self.primary_fs_id, '/d0')
+        self.mount_a.run_shell(["mkdir", "d0/.snap/snap0"])
+        time.sleep(30)
+        self.check_peer_status(self.primary_fs_name, self.primary_fs_id,
+                               "client.mirror_remote@ceph", '/d0', 'snap0', 1)
+        self.assertEqual(self.mount_b.ls('d0'), ['gone', 'link'])
+
+        # Without the backtrace, the MDS cannot find the file for the link.
+        self.fs.rank_asok(['flush', 'journal'])
+        self.fs._write_data_xattr(ino, "parent", "damaged")
+        restart_mds()
+        self.assertNotIn('link', self.mount_a.ls('d0'))
+
+        # compare everything with the remote side
+        self.config_set('client.mirror', 'cephfs_mirror_max_consecutive_failures_per_directory', 3)
+        self.config_set('client.mirror', 'cephfs_mirror_sync_from_remote', True)
+        self.mount_a.run_shell(["rm", "d0/gone"])
+        self.mount_a.run_shell(["mkdir", "d0/.snap/snap1"])
+        time.sleep(60)
+        status = self.mirror_daemon_command(f'peer status for fs: {self.primary_fs_name}',
+                                            'fs', 'mirror', 'peer', 'status',
+                                            f'{self.primary_fs_name}@{self.primary_fs_id}',
+                                            self.get_peer_uuid("client.mirror_remote@ceph"))
+        self.assertEqual(status['/d0']['state'], 'failed')
+        self.assertIn("does not have 'link'", status['/d0']['failure_reason'])
+        self.assertIn('link', self.mount_b.ls('d0'))
+        self.assertNotIn('snap1', self.mount_b.ls('d0/.snap'))
+
+        # When the file system is fine again, so is the mirror.  It tries again after a minute
+        # (cephfs_mirror_retry_failed_directories_interval).
+        out_json = self.fs.run_scrub(["start", "/d1", "recursive,repair,force"])
+        self.assertEqual(self.fs.wait_until_scrub_complete(tag=out_json["scrub_tag"]), True)
+        restart_mds()
+        self.assertIn('link', self.mount_a.ls('d0'))
+        time.sleep(120)
+        self.verify_snapshot('d0', 'snap1')
+        self.assertEqual(self.mount_b.ls('d0/.snap/snap1'), ['link'])
+        self.assertEqual(self.mount_b.read_file('d0/.snap/snap1/link').strip(), 'good')
+
+        self.config_set('client.mirror', 'cephfs_mirror_sync_from_remote', False)
+        self.remove_directory(self.primary_fs_name, self.primary_fs_id, '/d0')
         self.disable_mirroring(self.primary_fs_name, self.primary_fs_id)
 
     def test_mds_failover_while_mirror_daemon_is_stopped(self):

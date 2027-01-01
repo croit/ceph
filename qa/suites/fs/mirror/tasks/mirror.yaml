@@ -3,6 +3,9 @@ overrides:
     conf:
       mgr:
         debug client: 10
+    log-ignorelist:
+      - bad backtrace on inode
+      - Metadata damage detected
 
 tasks:
   - cephfs_test_runner:
