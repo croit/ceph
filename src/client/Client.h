@@ -1662,6 +1662,7 @@ private:
   std::chrono::seconds caps_release_delay, mount_timeout;
   bool enable_readdir_cache = true;
   bool avoid_redundant_lookups = false;
+  bool fail_lost_sessions = false;
   // trace generation
   std::ofstream traceout;
 

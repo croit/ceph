@@ -19,6 +19,7 @@ struct MetaRequest;
 struct MetaSession {
   mds_rank_t mds_num;
   ConnectionRef con;
+  ConnectionRef reset_con; // the MDS did not know this one any more
   version_t seq = 0;
   uint64_t cap_gen = 0;
   // Leases for dentries are only good if they have this number.  It is another one

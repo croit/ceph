@@ -613,3 +613,18 @@ options:
   - startup
   see_also:
   - client_enable_readdir_cache
+- name: client_fail_lost_sessions
+  type: bool
+  level: advanced
+  desc: fail all requests if the MDS has dropped the session
+  long_desc: If the MDS has evicted this client, and the client does not find itself
+    in the blocklist (any more), its requests normally wait for ever. With this option
+    they fail, and the file system has to be mounted again. This is for programs that
+    can do that by themselves. cephfs-mirror uses it.
+  default: false
+  services:
+  - mds_client
+  flags:
+  - startup
+  see_also:
+  - client_reconnect_stale

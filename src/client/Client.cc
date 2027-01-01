@@ -409,6 +409,8 @@ Client::Client(Messenger *m, MonClient *mc, Objecter *objecter_)
                 << dendl;
   avoid_redundant_lookups =
         cct->_conf.get_val<bool>("client_avoid_redundant_lookups");
+  fail_lost_sessions =
+        cct->_conf.get_val<bool>("client_fail_lost_sessions");
 
   if (cct->_conf->client_acl_type == "posix_acl")
     acl_type = POSIX_ACL;
@@ -16200,6 +16202,21 @@ int Client::get_local_osd()
 void Client::ms_handle_connect(Connection *con)
 {
   ldout(cct, 10) << __func__ << " on " << con->get_peer_addr() << dendl;
+  if (!fail_lost_sessions || con->get_peer_type() != CEPH_ENTITY_TYPE_MDS)
+    return;
+
+  std::scoped_lock lock(client_lock);
+  for (auto& [mds, s] : mds_sessions) {
+    if (s->state == MetaSession::STATE_STALE && s->con == con && s->reset_con == con) {
+      // It is the same MDS as before the reset, so it has really dropped our session.  We
+      // may have been blocklisted.  But if we were away for a long time, the entry has
+      // expired, and nobody would ever tell us.
+      lderr(cct) << "mds." << mds << " has dropped our session; fail until somebody mounts again"
+		 << dendl;
+      _closed_mds_session(s.get(), -CEPHFS_EBLOCKLISTED, true);
+      break;
+    }
+  }
 }
 
 bool Client::ms_handle_reset(Connection *con)
@@ -16250,10 +16267,18 @@ void Client::ms_handle_remote_reset(Connection *con)
 	      ldout(cct, 0) << "reset from mds we were open; close mds session for reconnect" << dendl;
 	      _closed_mds_session(s.get());
 	    } else {
+	      // This also happens if the MDS has been started again with the same address.
+	      // Then the next mdsmap tells us to reconnect, and the session goes on.
 	      ldout(cct, 0) << "reset from mds we were open; mark session as stale" << dendl;
 	      s->state = MetaSession::STATE_STALE;
+	      s->reset_con = con;
 	    }
 	  }
+	  break;
+
+	case MetaSession::STATE_STALE:
+	  // once more, before the new MDS has answered our reconnect
+	  s->reset_con = con;
 	  break;
 
 	case MetaSession::STATE_NEW:
