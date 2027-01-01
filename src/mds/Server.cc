@@ -4465,8 +4465,17 @@ void Server::_lookup_snap_ino(MDRequestRef& mdr)
   dout(7) << "lookup_snap_ino " << vino << " parent " << parent_ino << " hash " << hash << dendl;
 
   CInode *in = mdcache->lookup_snap_inode(vino);
+
+  // A file that was moved to a directory of another rank after the snapshot has its
+  // old version still here, with the old directory.  The auth MDS of the live file
+  // does not know it, and sends us to the auth MDS of the old directory, see below.
+  // If that one has a copy of the live file, it must not send us back again.  (It can
+  // take a few steps to find an MDS while something moves.)
+  const bool going_in_circles = !in && parent_ino && req->get_num_fwd() >= 4;
+
   if (CInode *any = in ? in : mdcache->get_inode(vino.ino);
-      any && !any->state_test(CInode::STATE_PURGING)) {
+      any && !any->state_test(CInode::STATE_PURGING) &&
+      (any->is_dir() || !going_in_circles)) {
     // Only the auth MDS knows which versions of the inode the snapshots have, and
     // their attributes.  And the client may have no path to ask for them later.
     CF_MDS_RetryRequestFactory cf(mdcache, mdr, true);
@@ -4476,7 +4485,7 @@ void Server::_lookup_snap_ino(MDRequestRef& mdr)
   if (!in) {
     in = mdcache->get_inode(vino.ino);
     if (in) {
-      if (in->state_test(CInode::STATE_PURGING) ||
+      if (in->state_test(CInode::STATE_PURGING) || !in->is_auth() ||
 	  !in->has_snap_data(vino.snapid)) {
 	if (in->is_dir() || !parent_ino) {
 	  respond_to_request(mdr, -CEPHFS_ESTALE);
