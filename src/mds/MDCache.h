@@ -580,8 +580,7 @@ class MDCache {
     auto p = cap_imports.find(ino);
     ceph_assert(p != cap_imports.end());
     ceph_assert(p->second.count(client) && p->second[client].size() == 1);
-    // Other clients can have caps for this inode, too.  If nobody reconnects them,
-    // export_remaining_imported_caps() tells these clients.
+    // Other clients can have caps for this inode, too.  Leave their entries alone.
     p->second.erase(client);
     if (p->second.empty())
       cap_imports.erase(p);
