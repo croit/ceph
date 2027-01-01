@@ -7741,6 +7741,11 @@ int Client::path_walk(InodeRef dirinode, const filepath& origpath, walk_dentry_r
     ldout(cct, 20) << "  (path is " << path << ")" << dendl;
     InodeRef next;
     if (!diri.get()->is_dir()) {
+      if (dname == "." && path.depth() == 1 && !extra_options.is_rename) {
+	// This is how the kernel looks up a file by its number, for its NFS server.
+	target = diri;
+	goto out;
+      }
       ldout(cct, 20) << diri.get() << " is not a dir inode, name " << dname.c_str() << dendl;
       rc = -ENOTDIR;
       goto out;
