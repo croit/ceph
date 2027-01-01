@@ -1366,6 +1366,9 @@ bool Locker::eval(CInode *in, int mask, bool caps_imported)
     }
   }
 
+  if (in->is_auth() && in->is_freezing_or_frozen())
+    eval_after_unfreeze(in, mask);
+
  retry:
   if (mask & CEPH_LOCK_IFILE)
     eval_any(&in->filelock, &need_issue, &finishers, caps_imported);
@@ -1420,6 +1423,20 @@ public:
     p->put(MDSCacheObject::PIN_PTRWAITER);
   }
 };
+
+/*
+ * Locks that are stable stay as they are while the inode is freezing or frozen,
+ * see file_eval() and simple_eval().  If the export is given up, or if it was only
+ * a split of the directory, nobody else looks at them after that.
+ */
+void Locker::eval_after_unfreeze(CInode *in, int mask)
+{
+  // No client wants anything from it, and it must not get another reference.
+  if (in->state_test(CInode::STATE_PURGING))
+    return;
+  in->add_waiter(CInode::WAIT_UNFREEZE,
+		 new C_Locker_Eval(this, in, mask & ~CEPH_LOCK_DN));
+}
 
 void Locker::try_eval(MDSCacheObject *p, int mask)
 {
