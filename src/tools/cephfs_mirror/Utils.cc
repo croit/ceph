@@ -83,6 +83,10 @@ int connect(std::string_view client_name, std::string_view cluster_name,
   cct->_conf.set_val("client_avoid_redundant_lookups", "true");
   // One for every directory in a listing.  Nobody needs the sizes of directories.
   cct->_conf.set_val("client_dirsize_rbytes", "false");
+  // And let requests fail if the MDS has thrown us out.  Then PeerReplayer::check_mounts()
+  // connects again.  After a long outage we are not in the blocklist any more, and would
+  // wait for ever.  (This is only the default, the configuration can change it.)
+  cct->_conf.set_val_default("client_fail_lost_sessions", "true");
 
   dout(10) << ": using mon addr=" << cct->_conf.get_val<std::string>("mon_host") << dendl;
 
