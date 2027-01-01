@@ -12,6 +12,7 @@ overrides:
       - Degraded data redundancy
       - MDS_CLIENTS_LAGGY
       - Reduced data availability
+      - OSDMAP_FLAGS
 tasks:
   - cephfs_test_runner:
       fail_on_skip: false

@@ -4,6 +4,7 @@ import logging
 import os
 import signal
 import time
+from io import StringIO
 from textwrap import dedent
 from tasks.cephfs.cephfs_test_case import CephFSTestCase
 from tasks.cephfs.fuse_mount import FuseMount
@@ -929,6 +930,37 @@ class TestSnapFlush(CephFSTestCase):
                              timeout=30)
         return p
 
+    def _wait_for_marker(self, mount, path):
+        """
+        Wait for a file that a process on the client machine writes, outside of
+        the file system.  Returns what is in the file, and removes it.
+        """
+        content = StringIO()
+        self.wait_until_true(
+            lambda: mount.client_remote.run(args=['cat', path], stdout=content,
+                                            check_status=False).returncode == 0,
+            timeout=30)
+        mount.client_remote.run(args=['rm', path])
+        return content.getvalue().strip()
+
+    def _open_to_read(self, mount, path):
+        """
+        Hold a file open, until the process is killed.
+        """
+        name = os.path.join(mount.hostfs_mntpt, path)
+        marker = os.path.join(mount.test_dir, 'open_' + os.path.basename(path))
+        p = mount._run_python(dedent(f"""
+            import time
+            f = open("{name}")
+            f.read(1)
+            open("{marker}", "w").close()
+            while True:
+                time.sleep(1)
+            """))
+        mount.background_procs.append(p)
+        self._wait_for_marker(mount, marker)
+        return p
+
     def _size(self, path, mount=None):
         """
         Without waiting for ever if the MDS does not answer.
@@ -1597,8 +1629,7 @@ class TestSnapFlush(CephFSTestCase):
         # The snapshots must not know the file, it gets a snaprealm otherwise.
         a.write_file('d/sub/other', 'x')
         a.write_file('d/f', 'one')
-        held = [a.open_background(f, write=False)
-                for f in ('d/sub/other', 'd/f')]
+        held = [self._open_to_read(a, f) for f in ('d/sub/other', 'd/f')]
         b.run_shell(['mv', 'd/f', 'd/sub/f'])
 
         self.fs.rank_fail()
@@ -1611,6 +1642,13 @@ class TestSnapFlush(CephFSTestCase):
         self.assertEqual(b.read_file('d/sub/f').strip(), 'three')
         for p in held:
             a.kill_background(p)
+
+    def _reconnecting(self, client):
+        """
+        None if the client has no session
+        """
+        sessions = self.fs.rank_asok(['session', 'ls'])
+        return {s['id']: s['reconnecting'] for s in sessions}.get(client)
 
     def test_client_is_evicted_while_mds_recovers(self):
         """
@@ -1626,10 +1664,6 @@ class TestSnapFlush(CephFSTestCase):
         held = self._open_rdwr(a, 'd/sub/f')
         id_a, id_b = a.get_global_id(), b.get_global_id()
 
-        def reconnecting(client):
-            sessions = self.fs.rank_asok(['session', 'ls'])
-            return {s['id']: s['reconnecting'] for s in sessions}.get(client)
-
         # The MDS waits for the other client meanwhile.
         self._stop(b)
         self.fs.fail()
@@ -1637,9 +1671,9 @@ class TestSnapFlush(CephFSTestCase):
         self.fs.wait_for_state('up:reconnect', reject='up:active',
                                timeout=MDS_RESTART_GRACE)
         gid = self.fs.get_rank()['gid']
-        self.wait_until_true(lambda: reconnecting(id_a) is False, timeout=20)
+        self.wait_until_true(lambda: self._reconnecting(id_a) is False, timeout=20)
         self.run_ceph_cmd('osd', 'blocklist', 'add', a.get_global_addr())
-        self.wait_until_true(lambda: reconnecting(id_a) is None, timeout=20)
+        self.wait_until_true(lambda: self._reconnecting(id_a) is None, timeout=20)
         self.fs.rank_asok(['session', 'evict', str(id_b)])
         self.fs.wait_for_state('up:active', timeout=MDS_RESTART_GRACE)
         self.assertEqual(self.fs.get_rank()['gid'], gid)
@@ -1650,6 +1684,63 @@ class TestSnapFlush(CephFSTestCase):
             mount.umount_wait(force=True)
             mount.mount_wait()
             self.assertEqual(mount.read_file('d/sub/f').strip(), 'old')
+
+    def test_reader_is_evicted_while_mds_recovers(self):
+        """
+        That nothing is left of a client that has come back to a new MDS, and was
+        evicted before this MDS was active.  Another client has the same file
+        open for writing.  The MDS must not change the locks of the file for it
+        before it has looked at all clients.  An auth pin that is left from that
+        keeps the directory from being split or exported.
+        """
+        a, b = self.mount_a, self.mount_b
+        a.run_shell(['mkdir', 'd'])
+        a.write_file('d/f', 'old')
+        reader = self._open_to_read(a, 'd/f')
+        writer = self._open_rdwr(b, 'd/f')
+        ino = b.path_to_ino('d/f')
+        id_a, id_b = a.get_global_id(), b.get_global_id()
+
+        # The MDS waits for this one, which never comes back.
+        marker = os.path.join(a.test_dir, 'client_id')
+        other = a._run_python(dedent(f"""
+            import cephfs as libcephfs
+            import os, signal
+
+            fs = libcephfs.LibCephFS(conffile='')
+            fs.mount()
+            with open("{marker}.tmp", "w") as f:
+                f.write(str(fs.get_instance_id()))
+            os.rename("{marker}.tmp", "{marker}")
+            os.kill(os.getpid(), signal.SIGSTOP)
+            """))
+        a.background_procs.append(other)
+        id_other = self._wait_for_marker(a, marker)
+
+        self.fs.fail()
+        self.fs.set_joinable()
+        self.fs.wait_for_state('up:reconnect', reject='up:active',
+                               timeout=MDS_RESTART_GRACE)
+        gid = self.fs.get_rank()['gid']
+        for client in (id_a, id_b):
+            self.wait_until_true(lambda: self._reconnecting(client) is False,
+                                 timeout=20)
+        self.run_ceph_cmd('osd', 'blocklist', 'add', a.get_global_addr())
+        self.wait_until_true(lambda: self._reconnecting(id_a) is None, timeout=20)
+        self.fs.rank_asok(['session', 'evict', id_other])
+        self.fs.wait_for_state('up:active', timeout=MDS_RESTART_GRACE)
+        self.assertEqual(self.fs.get_rank()['gid'], gid)
+
+        b.kill_background(writer)
+        self.wait_until_true(
+            lambda: self.fs.rank_asok(['dump', 'inode', str(ino)])['auth_pins'] == 0,
+            timeout=60)
+
+        a.kill_background(reader)
+        a.kill_background(other)
+        a.umount_wait(force=True)
+        a.mount_wait()
+        self.assertEqual(a.read_file('d/f').strip(), 'old')
 
     def test_multimds_reader_does_not_wait_for_next_tick(self):
         """

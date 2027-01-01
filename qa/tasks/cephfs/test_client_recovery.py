@@ -441,17 +441,126 @@ class TestClientRecovery(CephFSTestCase):
             os.mkdir("{path}/ready")
             time.sleep(3600)
             """))
+        self.mount_a.background_procs.append(writer)
         self.mount_b.wait_for_visible("ready")
 
         gid = self.mount_a.get_global_id()
         self.mount_a.kill()
         self.fs.mds_asok(['session', 'evict', str(gid)])
         self.mount_a.kill_cleanup()
-        self.mount_a._kill_background(writer)
 
         result = self.mount_b.run_shell(["stat", "-c", "%s %Y", "file"]).stdout.getvalue().split()
         self.assertEqual(result, ["1000", "1000"])
         self.mount_a.mount_wait()
+
+    def test_mtime_after_eviction_without_write(self):
+        """
+        The same for a client that has opened the file, but has not written anything.  This
+        time the MDS has not seen that the time was set.  In the second round it has not
+        seen either that the file was opened.
+        """
+        def restart_mds():
+            self.fs.rank_asok(['flush', 'journal'])
+            self.fs.fail()
+            self.fs.set_joinable()
+            self.fs.wait_for_daemons()
+
+        path = self.mount_a.hostfs_mntpt
+        self.mount_a.run_shell_payload("echo x > file && touch -d @1000 file && sync")
+        for i in range(2):
+            self.mount_a.umount_wait()
+            restart_mds()
+            self.mount_a.mount_wait()
+            writer = self.mount_a._run_python(dedent(f"""
+                import os, time
+                f = open("{path}/file", "r+")
+                os.mkdir("{path}/ready{i}")
+                time.sleep(3600)
+                """))
+            self.mount_a.background_procs.append(writer)
+            self.mount_b.wait_for_visible(f"ready{i}")
+            if i == 1:
+                restart_mds()
+
+            gid = self.mount_a.get_global_id()
+            self.mount_a.kill()
+            self.fs.mds_asok(['session', 'evict', str(gid)])
+            self.mount_a.kill_cleanup()
+
+            result = self.mount_b.run_shell(["stat", "-c", "%s %Y", "file"]).stdout.getvalue()
+            self.assertEqual(result.split(), ["2", "1000"])
+            self.mount_a.mount_wait()
+
+    def test_mtime_after_eviction_and_chmod(self):
+        """
+        That files get the time of the last write if a client dies before it has told the
+        MDS about it, also if somebody else changes the mode at that moment.  Otherwise a
+        backup does not notice that the files have changed.
+        """
+        nfiles = 100
+        # so that most files still wait for their recovery when the mode changes
+        self.config_set('mds', 'mds_max_file_recover', 1)
+
+        # The data is on disk, but only this client knows the new times.  (A kernel client
+        # would have told the MDS with the fdatasync().)
+        writer = self.mount_a._run_python(dedent(f"""
+            import cephfs as libcephfs
+            import os, time
+
+            fs = libcephfs.LibCephFS(conffile='')
+            fs.conf_set('client_caps_release_delay', '120')
+            fs.conf_set('client_metadata', 'role=writer')
+            fs.mount()
+            files = [fs.open("/file%d" % i, os.O_CREAT | os.O_WRONLY, 0o644)
+                     for i in range({nfiles})]
+            for fd in files:
+                fs.write(fd, b"x" * 1000, 0)
+                fs.futimes(fd, (1000, 1000))
+            fs.sync_fs()
+            for fd in files:
+                fs.write(fd, b"y" * 1000, 0)
+                fs.fsync(fd, 1)
+            fs.mkdir("/ready", 0o755)
+            time.sleep(3600)
+            """))
+        self.mount_a.background_procs.append(writer)
+        self.mount_b.wait_for_visible("ready")
+        ids = [s['id'] for s in self.fs.mds_asok(['session', 'ls'])
+               if s['client_metadata'].get('role') == 'writer']
+        self.assertEqual(len(ids), 1)
+        self.mount_a.kill_background(writer)
+
+        # This has to wait for the dead client.  Without the mount, which would also ask for
+        # the size, and that is only known when the file has been recovered.
+        chmod = self.mount_b._run_python(dedent(f"""
+            import cephfs as libcephfs
+            import threading
+
+            def chmod(files):
+                fs = libcephfs.LibCephFS(conffile='')
+                fs.mount()
+                for i in files:
+                    fs.chmod("/file%d" % i, 0o600)
+                fs.shutdown()
+
+            threads = [threading.Thread(target=chmod, args=(files,)) for files in
+                       (range({nfiles // 2}), range({nfiles} - 1, {nfiles // 2} - 1, -1))]
+            for t in threads:
+                t.start()
+            for t in threads:
+                t.join()
+            """))
+        time.sleep(5)
+        self.assertFalse(chmod.finished)
+        self.fs.mds_asok(['session', 'evict', str(ids[0])])
+        chmod.wait()
+
+        self.assertEqual(self.mount_b.read_file("file0").strip(), "y" * 1000)
+        result = self.mount_b.run_shell_payload('stat -c "%n %s %a %Y" file*').stdout.getvalue()
+        files = [line.split() for line in result.splitlines()]
+        self.assertEqual(len(files), nfiles)
+        self.assertEqual([f for f in files if f[1:3] != ["1000", "600"]], [])
+        self.assertEqual([f for f in files if int(f[3]) <= 1000], [])
 
     def test_names_after_mds_restart(self):
         """

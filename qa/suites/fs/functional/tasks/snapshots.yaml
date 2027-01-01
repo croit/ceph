@@ -5,6 +5,9 @@ overrides:
     log-ignorelist:
       - evicting unresponsive client
       - RECENT_CRASH
+      - slow request
+      - MDS_SLOW_REQUEST
+      - MDS_SLOW_METADATA_IO
 
 tasks:
 - exec:
