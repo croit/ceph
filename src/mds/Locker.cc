@@ -5219,16 +5219,22 @@ void Locker::handle_reqrdlock(SimpleLock *lock, const cref_t<MLock> &m)
     dout(7) << "handle_reqrdlock got rdlock request on " << *lock
 	    << " on " << *parent << dendl;
     ceph_assert(parent->is_auth()); // replica auth pinned if they're doing this!
-    if (lock->is_stable())
-      simple_sync(lock);
     if (!lock->is_stable()) {
-      // Wait like a rdlock of our own.  The one on the replica cannot nudge
-      // our log.
       dout(7) << "handle_reqrdlock delaying request until lock is stable" << dendl;
       lock->add_waiter(SimpleLock::WAIT_STABLE | MDSCacheObject::WAIT_UNFREEZE,
                        new C_MDS_RetryMessage(mds, m));
-      nudge_log(lock);
+    } else if (simple_sync(lock)) {
+      // Nobody had to give anything back, see sync_for_flush().
+      mds->queue_waiter(new C_Locker_Eval(this, parent, lock->get_type()));
+    } else if (!lock->is_stable()) {
+      // Wait like a rdlock of our own, see is_update_waited_for().  But do not
+      // look at the message again:  the replica has had its chance when the lock
+      // is stable, and if somebody writes, the lock is not SYNC any more by then.
+      // It would go back and forth for ever.
+      lock->add_waiter(SimpleLock::WAIT_STABLE, new C_MDSInternalNoop);
     }
+    // The rdlock on the replica cannot nudge our log.
+    nudge_log(lock);
   } else {
     dout(7) << "handle_reqrdlock dropping rdlock request on " << *lock
 	    << " on " << *parent << dendl;
