@@ -10214,8 +10214,12 @@ int Client::create_and_open(int dirfd, const char *relpath, int flags,
     // posix says we can only check permissions of existing files
     if (should_check_perms()) {
       r = may_open(InodeRef(in), flags, perms);
-      if (r < 0)
+      if (r < 0) {
+        // the MDS has opened it already, if it was there and we did not know that
+        if (fh)
+          _release_fh(fh);
         goto out;
+      }
     }
   }
 
@@ -15155,6 +15159,10 @@ int Client::ll_fsyncdir(dir_result_t *dirp)
 int Client::ll_open(Inode *in, int flags, Fh **fhp, const UserPerm& perms)
 {
   ceph_assert(!(flags & O_CREAT));
+
+  // the caller may have something else there, and it stays there if this fails
+  if (fhp)
+    *fhp = NULL;
 
   RWRef_t mref_reader(mount_state, CLIENT_MOUNTING);
   if (!mref_reader.is_state_satisfied())
